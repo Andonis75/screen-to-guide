@@ -1,65 +1,49 @@
-# 知行册 · Screen to Guide
+# 知行册 Screen to Guide
 
-把教学视频、软件录屏交给智能体，整理出原理讲解、操作步骤、关键截图和可复制的命令。读到某一步时，可以直接回看对应片段，到章末自动暂停，方便边看边做。
+**把教学视频变成一份可以跟着操作的图文手册。**
 
-知行册是一个 Agent Skill，配套本地 Python 工具，输出可离线阅读的 HTML、Markdown 和结构化 JSON。适合课程整理、软件培训和工作交接。
+看完 40 分钟的 Docker 教程，轮到自己动手时，才发现电脑的 80 端口已经被占用了。你记得命令里有个 `-p 80:80`，却想不起该改哪一个 `80`。为了确认一个参数，又得来回拖进度条。
 
-[下载](https://github.com/Andonis75/screen-to-guide/releases/latest) · [快速开始](#快速开始) · [输出样例](examples/synthetic-guide/README.md) · [使用说明](references/usage.md) · [技术文档](docs/technical-design.md)
+知行册是一个 Agent Skill。装好后，把视频文件或支持的公开链接发给智能体，它会按章节整理讲解、操作步骤和关键截图。你可以复制核对过的命令，也可以点时间回看当时的操作。视频播到章末会自动暂停，方便你切回自己的窗口接着做。
 
-![知行册阅读页：章节目录、课程概览与先看重点](docs/images/synthetic-guide-preview.jpg)
+手册可以离线阅读，适合做课程笔记、软件培训和工作交接。分析软件录屏时，知行册支持在本机运行 [Qwen3.5 和 Qwen3.8](#选择本地模型)。
 
-*阅读界面预览，使用仓库内置的合成样例。下载后打开 `examples/synthetic-guide/guide.html` 即可体验。*
+[查看 Docker 教程](examples/docker-guide/README.md) · [下载安装包](https://github.com/Andonis75/screen-to-guide/releases/latest) · [快速开始](#快速开始)
 
-## 能做什么
+## 用知行册跟着学 Docker
 
-- **理解视频内容**：把讲解整理成概览、原理和示例，按主题分章。
-- **照着步骤操作**：保留准备事项、入口、参数、命令和完成标志。
-- **直接复制命令**：核对后的命令放在对应步骤下，附运行终端、工作目录、预期结果和原片定位；需要替换参数的内容标为模板。
-- **对照原始画面**：关键步骤配源视频截图，支持打开原图查看细节。
-- **随时回看**：从章节或截图时间开始播放，到章末暂停，也可以继续观看完整视频。
-- **减少重复处理**：优先复用已有字幕，缺少字幕时本地转写；材料处理支持中断续跑。
-- **带走整理结果**：用浏览器阅读、打印为 PDF，或把 Markdown 和图片放进知识库。
+技术爬爬虾的 [Docker 实战教程](https://www.bilibili.com/video/BV1THKyzBER6/)长 39 分 28 秒。知行册整理出 12 章，收录了 56 段命令、代码和配置。
 
-支持本地视频，也可以通过可选的 yt-dlp 下载入口获取公开链接中的视频。
+![知行册生成的 Docker 手册第 4 章，左侧是章节目录，右侧有播放本章、操作步骤、复制命令和回看入口](examples/docker-guide/docker-chapter.png)
+
+翻到第 4 章就能找到 `-p 80:80` 的用法。冒号左边是电脑上的端口，右边是容器里的端口。电脑上的 80 被占用时，**只改左边的数字**。比如 8080 空闲，就写成 `-p 8080:80`，再打开 `http://localhost:8080`。
+
+在手册的 Windows 操作步骤里点 **回看 00:12:52**，就能看到老师输入命令的画面。视频播到 **13:02** 停下。点 **重播本章**，就会从 **09:34** 开始播放。
+
+[查看 12 章目录和操作示例](examples/docker-guide/README.md) · [回到原课 12:52](https://www.bilibili.com/video/BV1THKyzBER6/?t=772)
 
 ## 快速开始
 
-### 1. 准备本地环境
+在[下载页](https://github.com/Andonis75/screen-to-guide/releases/latest)选择文件名以 `screen-to-guide-v` 开头的 ZIP，解压到空间充足的磁盘。
 
-当前以 **Windows + Python 3.11** 为主要运行环境。先安装 [FFmpeg](https://ffmpeg.org/download.html)，将 `ffmpeg` 和 `ffprobe` 加入 PATH，或放在项目的 `.runtime/bin/` 下。
+想先体验章节回放和查看原图，可以用浏览器打开 `examples\synthetic-guide\guide.html`。这是一个独立的 9 秒演示，无需安装 Python 或下载模型。
 
-从 [Releases](https://github.com/Andonis75/screen-to-guide/releases/latest) 下载并解压到 `screen-to-guide` 目录，在该目录打开 PowerShell：
+### 1. 在 Windows 上安装知行册
+
+安装 [Python 3.11](https://www.python.org/downloads/windows/) 和 [FFmpeg](https://ffmpeg.org/download.html)。确保能在 PowerShell 里运行 `python`、`ffmpeg` 和 `ffprobe`。也可以把 `ffmpeg.exe` 和 `ffprobe.exe` 放进项目的 `.runtime\bin\`。
+
+在包含 `SKILL.md` 的 `screen-to-guide` 文件夹里打开 PowerShell，运行下面两条命令。
 
 ```powershell
 .\scripts\run.ps1 --setup
-
-# 教学视频没有可用字幕时，需要这个语音模型
-.\scripts\run.ps1 --prepare-model --kind asr
-
 .\scripts\run.ps1 --doctor
 ```
 
-环境、模型和缓存保存在项目的 `.runtime/` 下。教学视频优先使用已有字幕，有字幕时可以跳过语音模型。教学模式无需下载视觉大模型。
+第一条命令安装依赖，第二条检查环境。确认 `ok` 为 `true`，再根据[视频类型](#选择本地模型)准备需要的模型。Python 环境、模型和缓存都保存在项目的 `.runtime\` 目录里。
 
-**软件录屏**通过 OpenVINO GenAI 在本机识别弹窗、选项和表单状态。默认使用 Qwen3.5-4B INT4，下载约 3.58 GB。
+### 2. 把知行册添加到 Codex
 
-```powershell
-.\scripts\run.ps1 --prepare-model --model-id qwen3.5
-```
-
-**用 Qwen3.8 复查关键画面**。遇到两个相似的弹窗，可以让 [Qwen3.8-27B INT4](https://huggingface.co/OpenVINO/Qwen3.8-27B-int4-ov) 单独核对选中项和按钮。首次下载约 15.97 GB。下面用随包附带的演示片复查第 3 张图。
-
-```powershell
-.\scripts\run.ps1 --prepare-model --model-id qwen3.8
-.\scripts\run.ps1 --doctor --model-id qwen3.8
-.\scripts\run.ps1 ".\examples\synthetic-guide\source.mp4" --model-id qwen3.8 --low-memory --max-frames 3 --only-frame 3
-```
-
-在输出目录打开 `guide.html` 对照原图，或查看 `steps.json` 中的 `processing.model` 确认型号。单独复查仍要加载完整权重，CPU 上可能需要数分钟。已有的 Qwen2.5-VL 仍可使用。详见[模型选择与内存说明](references/usage.md#选择软件录屏的视觉模型)和[实测记录](docs/validation.md)。
-
-### 2. 安装为 Skill
-
-将完整项目放入智能体宿主的技能目录，名称保留为 `screen-to-guide`。以 Codex 为例，可以在项目根目录执行以下命令，建立目录链接，让模型继续保留在项目所在磁盘：
+首次安装时，在同一个 PowerShell 窗口运行以下命令。这样 Codex 就能找到知行册，模型也能留在原来的磁盘上。
 
 ```powershell
 $skillSource = (Get-Location).Path
@@ -68,60 +52,94 @@ New-Item -ItemType Directory -Force -Path (Split-Path $skillTarget) | Out-Null
 New-Item -ItemType Junction -Path $skillTarget -Target $skillSource
 ```
 
-已有同名 Skill 时，更新原安装目录即可。其他宿主按各自的 Skill 安装方式导入本项目。
+这个链接指向当前文件夹，请保留它的位置。已安装过知行册的用户可以直接更新原目录，保留 `.runtime\`。其他支持 Agent Skills 的工具，请按各自的安装方式导入整个 `screen-to-guide` 文件夹。
 
-### 3. 交给智能体处理
+### 3. 生成第一份手册
 
-安装完成后，向智能体提供视频路径和输出位置：
+在 Codex 里打开一个新会话，把下面的路径换成自己的视频文件和输出目录。
 
-> 使用 $screen-to-guide，把 `D:\视频\教学.mp4` 整理成可以跟着做的图文指南，输出到 `D:\文档\教学`。讲清原理和操作步骤，保留关键截图、命令与章节回看。
+> 用 `$screen-to-guide` 把 `D:\视频\Docker.mp4` 整理成图文手册，保存到 `D:\手册\Docker`。按章节讲清楚每一步在哪儿操作、输入什么、做完会看到什么。保留关键截图和可以复制的命令。
 
-智能体会准备字幕或转写、截图和画面文字，结合原片整理正文，再通过固定渲染器生成文档。软件操作录屏也使用同一个 Skill，由智能体选择对应流程。
+完成后，用浏览器打开 `D:\手册\Docker\guide.html`，从左侧目录选一章开始跟做。
 
-完成后打开输出目录中的 `guide.html`。分享给别人时，将整个输出目录一起打包，保留其中的图片和视频文件。
+也可以发公开视频链接。首次使用前，先[安装 yt-dlp 下载组件](references/usage.md#可选公开链接获取)。知行册会下载视频和可用字幕，再在本机处理。下载时会选择平台允许的最高清晰度，最高 1080p。如果链接只能下载预览片段，请改用完整的视频文件。
 
-## 输出是什么样的
+单个视频最长 **2 小时**，最大 **8 GiB**。处理长视频时，给音频、截图和回放视频留出磁盘空间。任务中断后，可以让智能体[从上次停下的地方继续提取素材](references/usage.md#教学材料字幕优先与恢复处理)。
 
-| 文件 | 用途 |
+## 选择本地模型
+
+**整理教学视频不需要下载 Qwen。** 同一文件夹里有完整的 `Docker.srt` 或 `Docker.zh.vtt` 时，知行册会优先读取它们来整理 `Docker.mp4`。如果只有画面上的字幕，或者字幕文件不完整，就需要用 Whisper 在本机转写讲解。第一次用 Whisper 时运行下面的命令。
+
+```powershell
+.\scripts\run.ps1 --prepare-model --kind asr
+```
+
+**软件录屏支持 Qwen3.5 和 Qwen3.8。** 两款视觉模型都通过 Intel OpenVINO 在本机运行，负责识别画面里的弹窗、按钮和选项状态。智能体根据这些信息和操作顺序编写手册。只需下载其中一款。
+
+| 模型 | 首次下载 | 适用场景 |
+| --- | ---: | --- |
+| Qwen3.5-4B INT4 | 约 3.58 GB | 默认使用。日常整理录屏或电脑内存有限时选它。 |
+| Qwen3.8-27B INT4 | 约 15.97 GB | 需要复查相似弹窗里的选项，且电脑内存充足时选它。 |
+
+选择默认的 Qwen3.5 时，运行下面的命令。
+
+```powershell
+.\scripts\run.ps1 --prepare-model --model-id qwen3.5
+```
+
+<details>
+<summary>用 Qwen3.8 复查录屏中的一张截图</summary>
+
+即使只看一张图，Qwen3.8 也需要加载完整模型。先运行下面的命令，查看 `models.vlm.windows_memory.warning`。如果提示内存不足，建议用 Qwen3.5。
+
+```powershell
+.\scripts\run.ps1 --doctor --model-id qwen3.8
+```
+
+内存充足时，下载模型，再用安装包里 9 秒演示的第 3 张截图试跑。
+
+```powershell
+.\scripts\run.ps1 --prepare-model --model-id qwen3.8
+.\scripts\run.ps1 ".\examples\synthetic-guide\source.mp4" --model-id qwen3.8 --low-memory --max-frames 3 --only-frame 3
+```
+
+在输出目录打开 `guide.html`，对照截图里的文件名 `星河示例项目.pdf` 和“已生成”状态。`steps.json` 中的 `processing.model` 会记录实际使用的模型。处理自己的录屏时，也要向智能体说明使用 Qwen3.8，或在分析命令里加上 `--model-id qwen3.8`。
+
+[模型选择与内存说明](references/usage.md#选择软件录屏的视觉模型) · [本地运行记录](docs/validation.md)
+
+</details>
+
+## 阅读、编辑和分享手册
+
+| 用途 | 文件 |
 | --- | --- |
-| `guide.html` | 在浏览器中阅读，查看原图、回看章节、打印为 PDF |
-| `guide.md` | 复制内容、继续编辑或导入知识库 |
-| `lesson.json` / `steps.json` | 保存章节或步骤、时间定位与来源信息 |
-| `frames/` 和视频副本 | 文档引用的截图与本地回放素材 |
+| 边看边做，查看原图、回放或打印成 PDF | 用浏览器打开 `guide.html` |
+| 修改文字或导入知识库 | 打开 `guide.md`，保留它引用的图片 |
+| 用程序读取章节、步骤和时间 | 教学视频用 `lesson.json`，软件录屏用 `steps.json` |
 
-[查看合成样例](examples/synthetic-guide/README.md)，或直接阅读其 [Markdown 文档](examples/synthetic-guide/guide.md)。
+分享给同事时，**把整个输出文件夹打包**。对方解压后打开 `guide.html` 就能阅读。只发 HTML 文件，截图和回放视频会加载失败。
 
-## 也可以使用命令行
+截取画面、识别文字和转写语音都在本机完成。写手册时是否调用在线服务，取决于你用的智能体。知行册会保留录屏里的原始内容，分享前请检查账号、密钥和个人信息。
 
-环境准备完成后，直接提取一段教学视频的材料：
+## 使用说明与开发文档
+
+<details>
+<summary>用命令行提取教学视频的字幕、截图和画面文字</summary>
+
+在项目目录里运行以下命令。没有可用字幕时，需要先准备上面的 Whisper 模型。
 
 ```powershell
 .\.runtime\venv\Scripts\python.exe -X utf8 scripts/prepare_lesson.py `
-  "D:\视频\教学.mp4" --output-dir "D:\文档\教学"
+  "D:\视频\Docker.mp4" --output-dir "D:\手册\Docker"
 ```
 
-这个命令生成转写、截图和 OCR 材料；完整教材继续由 Agent 整理，或自行编写中间稿后渲染。同一材料任务中断后，在原命令末尾加 `--resume` 续跑。
+这个命令只提取素材。要生成完整手册，还需要智能体整理讲解、核对步骤并生成页面。提取过程如果中断，保留原来的输入文件和输出目录，在同一条命令末尾加上 `--resume` 即可继续。
 
-| 需要做的事 | 对应说明 |
-| --- | --- |
-| 下载公开链接中的视频与字幕 | [公开链接获取](references/usage.md#可选公开链接获取) |
-| 指定字幕、强制转写、恢复材料任务 | [字幕与恢复处理](references/usage.md#教学材料字幕优先与恢复处理) |
-| 调整软件录屏分析参数 | [处理录屏](references/usage.md#处理录屏) |
-| 编写、修改和重新生成教学文档 | [教学流程](references/teaching-guide.md) |
-| 排查环境、模型和媒体问题 | [故障定位](references/usage.md#失败时) |
+</details>
 
-## 使用前了解
+- [用命令行处理录屏、指定字幕和排查错误](references/usage.md)
+- [把教学视频整理成手册](references/teaching-guide.md) · [核对命令和参数](references/command-evidence.md)
+- [Intel OpenVINO 在知行册中的用途](docs/technical-design.md) · [测试记录](docs/validation.md)
+- [Skill 使用规则](SKILL.md) · [运行测试和打包](docs/development.md) · [反馈问题](https://github.com/Andonis75/screen-to-guide/issues)
 
-- 当前单段视频上限为 **2 小时、8 GiB**。语音分块处理，教学任务支持逐块恢复；较长视频还需为音轨、图片和播放副本预留磁盘空间。
-- 截图清晰度取决于源视频。链接下载选择可取得的最高不超过 1080p 的格式；下载受平台与访问权限影响，也可直接使用本地视频。
-- 抽帧、OCR 和语音转写在本机运行；智能体整理阶段的数据处理方式取决于所用宿主。输出保留视频原内容，不自动脱敏。
-
-本地推理使用 OpenVINO，配合 Whisper、PP-OCR 和可选视觉模型。具体模型、处理流程与验证结果见[技术文档](docs/technical-design.md)和[验证记录](docs/validation.md)。
-
-## 开发与贡献
-
-欢迎通过 [Issues](https://github.com/Andonis75/screen-to-guide/issues) 反馈使用问题、遗漏步骤或改进建议。复现信息建议包含运行环境、命令和错误信息；分享样例前请移除个人信息与访问凭据。
-
-[开发说明](docs/development.md) · [Skill 工作流](SKILL.md) · [第三方组件](THIRD_PARTY_NOTICES.md)
-
-项目自有代码与文档采用 [MIT 许可证](LICENSE)，第三方代码及模型遵循各自许可证。
+项目代码和文档采用 [MIT 许可证](LICENSE)。第三方代码和模型的许可见[第三方说明](THIRD_PARTY_NOTICES.md)。
