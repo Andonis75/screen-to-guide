@@ -15,6 +15,9 @@ import sys
 import time
 import uuid
 
+from screen_guide.models import model_state, pinned_model
+from screen_guide.memory import inference_priority, windows_memory
+
 ROOT = Path(__file__).resolve().parents[1]
 VENV = ROOT / ".runtime" / "venv"
 VENV_PYTHON = VENV / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -37,13 +40,17 @@ def parser():
     actions.add_argument("--render-manifest", metavar="JSON", help="从已复核 JSON 重建指南，不运行模型")
     result.add_argument("--overwrite-guide", action="store_true", help="允许重建 guide.html、guide.md、steps.json")
     result.add_argument("--kind", choices=("vlm", "asr"), default="vlm")
-    result.add_argument("--model-id")
-    result.add_argument("--model-dir")
+    models = result.add_mutually_exclusive_group()
+    models.add_argument("--model-id", help="准备、检查或分析时选择固定模型，如 qwen3.8、qwen3.5、qwen2.5")
+    models.add_argument("--model-dir", help="检查或分析本地 OpenVINO 视觉模型的独立目录")
     result.add_argument("--mode", choices=("analyze", "evidence"), default="analyze")
     result.add_argument("--output-dir")
     result.add_argument("--max-frames", type=int, default=12)
+    result.add_argument("--only-frame", type=int, action="append", metavar="N",
+                        help="只分析选帧结果中第 N 张截图（从 1 开始，可重复传入）。复查时保持原抽帧参数。")
     result.add_argument("--sample-interval", type=float, default=1.0)
     result.add_argument("--device", default=None)
+    result.add_argument("--low-memory", action="store_true", help="CPU 视觉推理使用单流、最多 4 线程和 512 像素缩略图，保留原图")
     result.add_argument("--no-ocr", action="store_true")
     result.add_argument("--transcribe", action="store_true")
     result.add_argument("--no-copy-video", action="store_true")
@@ -53,20 +60,29 @@ def parser():
     return result
 
 
-def model_state(directory, kind="vlm"):
-    directory = Path(directory).resolve()
-    stems = (["openvino_language_model", "openvino_vision_embeddings_model", "openvino_text_embeddings_model",
-              "openvino_tokenizer", "openvino_detokenizer"] if kind == "vlm"
-             else ["openvino_encoder_model", "openvino_decoder_model"])
-    if kind == "vlm" and (directory / "openvino_vision_embeddings_merger_model.xml").exists():
-        stems.append("openvino_vision_embeddings_merger_model")
-    required = [stem + suffix for stem in stems for suffix in (".xml", ".bin")]
-    missing = [name for name in required if not (directory / name).is_file() or not (directory / name).stat().st_size]
-    return {"path": str(directory), "assets_present": not missing, "missing": missing}
+def visual_model_state(options, config):
+    if options.model_dir:
+        return model_state(options.model_dir)
+    spec = pinned_model(config, "vlm", options.model_id)
+    directory = ROOT / spec["model_dir"]
+    selected = model_state(directory, spec=spec)
+    # Existing installations can keep processing offline until the new model is prepared.
+    # Explicit requests and interrupted installs must never silently change models.
+    if options.model_id is None and not directory.exists():
+        for alias, settings in config.get("vlm_alternatives", {}).items():
+            # A high-memory preset must never be activated by directory order.
+            if not settings.get("reuse_on_upgrade"):
+                continue
+            other = pinned_model(config, "vlm", alias)
+            installed = model_state(ROOT / other["model_dir"], spec=other)
+            if installed["assets_present"]:
+                return {**installed, "fallback": True}
+    return selected
 
 
 def tool_state(value):
-    path = shutil.which(value)
+    from screen_guide.media import find_tool
+    path = find_tool(value)
     if not path:
         return {"available": False, "path": None}
     try:
@@ -77,7 +93,21 @@ def tool_state(value):
         return {"available": False, "path": path, "error": str(exc)}
 
 
+def memory_advice(model, device):
+    if model.get("alias") != "qwen3.8" or device != "CPU":
+        return None
+    stats = windows_memory()
+    # The Windows test reached 15.5 GiB in private bytes before decoding.
+    # Keep some headroom for other applications. This is advice, not a hardware requirement.
+    if stats and stats["available_commit_mib"] < 18 * 1024:
+        stats["warning"] = (
+            f"Windows 当前可提交内存约 {stats['available_commit_mib'] / 1024:.1f} GiB。"
+            "Qwen3.8-27B 可能耗尽内存。建议先释放内存，或使用 --model-id qwen3.5。")
+    return stats
+
+
 def doctor(options, config):
+    from screen_guide.media import MAX_DURATION_SECONDS, MAX_FILE_BYTES, MAX_FRAMES
     packages = {}
     for line in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines():
         name = line.split("==")[0].strip()
@@ -94,7 +124,10 @@ def doctor(options, config):
             devices = list(ov.Core().available_devices)
     except (ImportError, RuntimeError) as exc:
         device_error = str(exc)
-    vlm = model_state(options.model_dir or ROOT / config["model_dir"])
+    vlm = visual_model_state(options, config)
+    advice = memory_advice(vlm, options.device or config["device"])
+    if advice:
+        vlm["windows_memory"] = advice
     asr = model_state(ROOT / config["asr_model_dir"], "asr")
     tools = {"ffmpeg": tool_state(options.ffmpeg), "ffprobe": tool_state(options.ffprobe)}
     return {"ok": True, "skill": "screen-to-guide", "version": config["version"],
@@ -105,7 +138,8 @@ def doctor(options, config):
             "capabilities": {"evidence": all(t["available"] for t in tools.values()),
                              "analyze_assets_present": vlm["assets_present"], "transcribe_assets_present": asr["assets_present"],
                              "local_only_processing": True, "model_download_requires_explicit_prepare": True,
-                             "max_frames": 96, "max_duration_seconds": 1800, "max_file_bytes": 2147483648}}
+                             "max_frames": MAX_FRAMES, "max_duration_seconds": MAX_DURATION_SECONDS,
+                             "max_file_bytes": MAX_FILE_BYTES, "asr_chunk_seconds": 300}}
 
 
 def setup_environment():
@@ -191,9 +225,18 @@ def process_video(options, config):
     from screen_guide.inference import add_ocr, analyze_frames, evidence_steps, transcribe
     from screen_guide.render import render_guide
     started = time.perf_counter()
-    model_dir = Path(options.model_dir or ROOT / config["model_dir"]).expanduser().resolve()
-    if options.mode == "analyze" and not model_state(model_dir)["assets_present"]:
-        raise ValueError("本地视觉模型尚未完整准备。先运行 --prepare-model，或显式使用 --mode evidence。")
+    if options.low_memory and (options.mode != "analyze" or (options.device or config["device"]) != "CPU"):
+        raise ValueError("--low-memory 仅适用于 CPU 视觉分析。")
+    if options.mode == "analyze":
+        vlm = visual_model_state(options, config)
+        if not vlm["assets_present"]:
+            details = vlm["problems"] + vlm["missing"][:3]
+            command = "--prepare-model" + (f" --model-id {vlm['alias']}" if "alias" in vlm else "")
+            raise ValueError(f"视觉模型未就绪（{'、'.join(details)}）。检查指定目录或运行 {command}。")
+        progress(f"本地视觉模型：{vlm.get('model_id', vlm['path'])}")
+        advice = memory_advice(vlm, options.device or config["device"])
+        if advice and advice.get("warning"):
+            progress(advice["warning"])
     resolved_tools = {name: tool_state(getattr(options, name)) for name in ("ffmpeg", "ffprobe")}
     if not all(item["available"] for item in resolved_tools.values()):
         raise ValueError("请安装 FFmpeg/ffprobe 并加入 PATH，或传入 --ffmpeg 与 --ffprobe 的完整路径。")
@@ -207,7 +250,13 @@ def process_video(options, config):
     progress("校验录屏并提取带原始时间戳的截图")
     original_hash = sha256(source)
     frames = extract_frames(source, destination, ffmpeg=ffmpeg, ffprobe=ffprobe,
-                            max_frames=options.max_frames, sample_interval=options.sample_interval)
+                            max_frames=options.max_frames, sample_interval=options.sample_interval,
+                            only_frames=options.only_frame)
+    selection = {}
+    if options.only_frame:
+        selection = {"selected_frame_ids": [f["id"] for f in frames]}
+        progress("只分析指定截图：" + "、".join(selection["selected_frame_ids"]))
+    sample_ends = {f["id"]: f.pop("next_sample_seconds") for f in frames if "next_sample_seconds" in f}
     warnings, ocr_metadata, transcript = [], None, []
     if not options.no_ocr:
         with redirect_stdout(sys.stderr):
@@ -219,18 +268,26 @@ def process_video(options, config):
         else:
             with redirect_stdout(sys.stderr):
                 transcript = transcribe(audio, asr_dir, options.device or config["device"], progress)
-    config = dict(config, resolved_model_dir=str(model_dir), device=options.device or config["device"],
+    config = dict(config, device=options.device or config["device"],
                   duration_seconds=metadata["duration_seconds"], transcript=transcript)
     model_metadata = {"model": None, "device": None}
     if options.mode == "analyze":
-        with redirect_stdout(sys.stderr):
+        config.update(resolved_model_dir=vlm["path"], selected_model=vlm.get("alias"),
+                      low_memory=options.low_memory, **selection)
+        if vlm.get("fallback"):
+            warnings.append(f"默认模型尚未安装，本次使用本机已有的 {vlm['model_id']}。")
+        with inference_priority(options.low_memory, watch_pages=vlm.get("alias") == "qwen3.8") as stats, redirect_stdout(sys.stderr):
             steps, model_metadata = analyze_frames(frames, destination, config, progress)
+        if stats:
+            model_metadata["windows_memory"] = stats
         warnings.extend(model_metadata.pop("warnings", []))
     else:
         steps = evidence_steps(frames, metadata["duration_seconds"])
         warnings.append("证据模式：仅保存截图与识别文字，尚未判断操作步骤。")
     for step in steps:
         step["review_status"] = "pending"
+        if step["frame_ids"][0] in sample_ends:
+            step["end_seconds"] = sample_ends[step["frame_ids"][0]]
     if sha256(source) != original_hash:
         raise ValueError("处理期间源录屏发生变化；请使用稳定的文件重新生成。")
     packaged_video, playback_metadata = None, None
@@ -241,20 +298,26 @@ def process_video(options, config):
         warnings.extend(playback["warnings"])
         if playback_metadata["source_sha256"] != original_hash:
             raise ValueError("处理期间源录屏发生变化；播放副本与截图来源校验不一致。")
-    manifest = {"schema_version": 1, "title": source.stem + " · 操作手册草稿",
+    manifest = {"schema_version": 1, "title": source.stem + (" · 指定画面分析" if selection else " · 操作手册草稿"),
                 "created_at": datetime.now(timezone.utc).isoformat(),
                 "source": {"name": source.name, "sha256": original_hash, **metadata},
-                "processing": {"mode": options.mode, "local_only": True, **model_metadata, "ocr": ocr_metadata, "playback": playback_metadata,
+                "processing": {"mode": options.mode, "local_only": True, "skill_version": config["version"],
+                               "max_frames": options.max_frames, "sample_interval": options.sample_interval,
+                               **selection, **model_metadata, "ocr": ocr_metadata, "playback": playback_metadata,
                                "elapsed_seconds": round(time.perf_counter() - started, 3), "warnings": warnings},
                 "video": packaged_video, "frames": frames, "steps": steps, "transcript": transcript}
     paths = render_guide(manifest, destination)
-    return {"ok": True, "mode": options.mode, "output_dir": str(destination), "frame_count": len(frames),
+    return {"ok": True, "mode": options.mode, "model": model_metadata["model"],
+            "output_dir": str(destination), "frame_count": len(frames),
             "step_count": len(steps), "warnings": warnings, "files": {key: str(value) for key, value in paths.items()}}
 
 
 def main(arguments=None):
     options = parser().parse_args(arguments)
     try:
+        # NumPy is used for small image/audio transforms. OpenVINO runs its own
+        # worker pool. Avoid reserving another large BLAS pool before importing NumPy.
+        os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
         cache = ROOT / ".runtime" / "cache"
         for name, path in {
             "UV_CACHE_DIR": cache / "uv", "PIP_CACHE_DIR": cache / "pip",
@@ -270,6 +333,8 @@ def main(arguments=None):
             raise ValueError("管理命令或重建指南命令无需同时传入录屏。")
         if options.overwrite_guide and not options.render_manifest:
             raise ValueError("--overwrite-guide 仅用于 --render-manifest。")
+        if options.prepare_model and options.model_dir:
+            raise ValueError("--prepare-model 使用固定模型目录。请通过 --model-id 选择模型。")
         config = configuration()
         if options.setup:
             result = setup_environment()

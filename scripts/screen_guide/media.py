@@ -11,15 +11,23 @@ import shutil
 import subprocess
 import tempfile
 
-MAX_DURATION_SECONDS = 1800
-MAX_FILE_BYTES = 2 * 1024**3
-MAX_FRAMES = 96
+MAX_DURATION_SECONDS = 7200
+MAX_FILE_BYTES = 8 * 1024**3
+MAX_FRAMES = 240
 MAX_CANDIDATES = 1200
 THUMB_WIDTH, THUMB_HEIGHT = 160, 90
 
 
 class MediaError(ValueError):
     """The source or local media tool could not produce trustworthy evidence."""
+
+
+def find_tool(name: str) -> str | None:
+    """Respect the supplied executable and PATH before looking in the Skill's private bin."""
+    path = shutil.which(name)
+    if path or name not in ("ffmpeg", "ffprobe"):
+        return path
+    return shutil.which(name, path=str(Path(__file__).resolve().parents[2] / ".runtime" / "bin"))
 
 
 def _source_path(source: Path) -> Path:
@@ -30,7 +38,7 @@ def _source_path(source: Path) -> Path:
     if not path.is_file():
         raise MediaError(f"Media file does not exist: {path}")
     if not 0 < path.stat().st_size <= MAX_FILE_BYTES:
-        raise MediaError("Media must be nonempty and at most 2 GiB.")
+        raise MediaError("Media must be nonempty and at most 8 GiB.")
     return path
 
 
@@ -62,8 +70,8 @@ def probe_media(source: Path, ffprobe: str) -> dict:
                      if s.get("duration") not in (None, "N/A")]
         duration = max(durations)
         width, height = int(video["width"]), int(video["height"])
-        if not math.isfinite(duration) or not 0 < duration <= MAX_DURATION_SECONDS:
-            raise MediaError("Video duration must be between 0 and 1800 seconds.")
+        if not math.isfinite(duration) or duration <= 0:
+            raise MediaError("Video duration must be positive and finite.")
         if not 0 < width <= 16384 or not 0 < height <= 16384 or width * height > 40_000_000:
             raise MediaError("Video dimensions exceed the supported decoding bounds.")
     except (KeyError, TypeError, StopIteration, ValueError) as exc:
@@ -78,13 +86,19 @@ def probe_media(source: Path, ffprobe: str) -> dict:
             return default
     audio = next((s for s in streams if s.get("codec_type") == "audio"), {})
     origin = number(data.get("format", {}), "start_time", 0.0)
-    return {"duration_seconds": duration, "width": width, "height": height,
+    metadata = {"duration_seconds": duration, "width": width, "height": height,
             "has_audio": any(s.get("codec_type") == "audio" for s in streams),
             "video_codec": video.get("codec_name", "unknown"), "audio_codec": audio.get("codec_name"),
             "pixel_format": video.get("pix_fmt"), "color_transfer": video.get("color_transfer"),
             "start_time_seconds": origin, "video_start_seconds": number(video, "start_time", origin),
             "video_duration_seconds": number(video, "duration"),
             "audio_start_seconds": number(audio, "start_time", origin), "audio_duration_seconds": number(audio, "duration")}
+    metadata['container_duration_seconds'] = number(data.get('format', {}), 'duration')
+    timeline = _timeline_duration(metadata)
+    if not math.isfinite(timeline) or not 0 < timeline <= MAX_DURATION_SECONDS:
+        raise MediaError("Video duration must be between 0 and 7200 seconds after timestamp normalization.")
+    metadata.update(duration_seconds=timeline, duration_normalized=True)
+    return metadata
 
 
 def _input(ffmpeg: str, source: Path, *, threads: int | None = None) -> list[str]:
@@ -124,9 +138,19 @@ def _select(points: list[tuple[int, float]], scores: list[float], maximum: int, 
     return chosen
 
 
+def _pts_selection(points):
+    # A left-deep chain of >100 additions exceeds FFmpeg's expression-parser
+    # recursion bound. Balance the exact-PTS expression for long-course frames.
+    terms = [f"eq(pts,{point})" for point in points]
+    while len(terms) > 1:
+        terms = [f"({terms[i]}+{terms[i + 1]})" if i + 1 < len(terms) else terms[i]
+                 for i in range(0, len(terms), 2)]
+    return terms[0]
+
+
 def extract_frames(source: Path, output_dir: Path, *, ffmpeg: str, ffprobe: str,
                    max_frames: int = 24, sample_interval: float = 1.0,
-                   scene_threshold: float = 0.015) -> list[dict]:
+                   scene_threshold: float = 0.015, only_frames: list[int] | None = None) -> list[dict]:
     """Select changes plus temporal coverage, then export exact source frames.
 
     Analysis uses at most 1200 tiny grayscale frames (about 17 MiB). A second
@@ -136,14 +160,17 @@ def extract_frames(source: Path, output_dir: Path, *, ffmpeg: str, ffprobe: str,
     """
     if isinstance(max_frames, bool) or not isinstance(max_frames, int) or not 1 <= max_frames <= MAX_FRAMES:
         raise MediaError(f"max_frames must be an integer between 1 and {MAX_FRAMES}.")
+    if only_frames is not None and (not only_frames or any(
+            type(n) is not int or not 1 <= n <= max_frames for n in only_frames)):
+        raise MediaError(f"--only-frame 应为 1 到 --max-frames（{max_frames}）之间的截图编号。")
     if not math.isfinite(sample_interval) or not 0 < sample_interval <= MAX_DURATION_SECONDS:
-        raise MediaError("sample_interval must be a positive finite duration up to 1800 seconds.")
+        raise MediaError("sample_interval must be a positive finite duration up to 7200 seconds.")
     if not math.isfinite(scene_threshold) or not 0 <= scene_threshold <= 1:
         raise MediaError("scene_threshold must be between 0 and 1.")
     source = _source_path(source)
     metadata = probe_media(source, ffprobe)
     interval = max(sample_interval, metadata["duration_seconds"] / (MAX_CANDIDATES - 1))
-    timeout = min(900, max(60, metadata["duration_seconds"] * 1.5 + 30))
+    timeout = min(7200, max(60, metadata["duration_seconds"] * 1.5 + 30))
     selection = f"select='isnan(prev_selected_t)+gte(t-prev_selected_t,{interval:.12g})'"
     result = _run(_input(ffmpeg, source) + ["-map", "0:V:0", "-an", "-sn", "-dn", "-vf",
                   f"{selection},scale={THUMB_WIDTH}:{THUMB_HEIGHT},format=gray,showinfo",
@@ -158,14 +185,18 @@ def extract_frames(source: Path, output_dir: Path, *, ffmpeg: str, ffprobe: str,
         previous, current = pixels[(i - 1) * frame_size:i * frame_size], pixels[i * frame_size:(i + 1) * frame_size]
         scores.append(sum(abs(a - b) for a, b in zip(previous, current)) / (255 * frame_size))
     selected = _select(points, scores, max_frames, scene_threshold)
-    indices = sorted(selected)
+    all_indices = sorted(selected)
+    ordinals = sorted(set(only_frames)) if only_frames else list(range(1, len(all_indices) + 1))
+    if ordinals[-1] > len(all_indices):
+        raise MediaError(f"--only-frame 超出本次选取的 {len(all_indices)} 张截图，请检查抽帧参数。")
+    indices = [all_indices[n - 1] for n in ordinals]
     destination = Path(output_dir).resolve()
     destination.mkdir(parents=True, exist_ok=True)
     frame_dir = destination / "frames"
     frame_dir.mkdir(exist_ok=True)
     # Temporary outputs avoid leaving plausible evidence after a failed export.
     with tempfile.TemporaryDirectory(prefix=".frame-export-", dir=destination) as temporary:
-        exact = "+".join(f"eq(pts,{points[index][0]})" for index in indices)
+        exact = _pts_selection([points[index][0] for index in indices])
         export = _run(_input(ffmpeg, source) + ["-map", "0:V:0", "-an", "-sn", "-dn", "-vf",
                       f"select='{exact}',scale='min(1920,iw)':-2,showinfo", "-frames:v", str(len(indices)),
                       "-fps_mode", "passthrough", "-q:v", "2", str(Path(temporary) / "frame-%04d.jpg")], timeout)
@@ -175,7 +206,7 @@ def extract_frames(source: Path, output_dir: Path, *, ffmpeg: str, ffprobe: str,
         if exported != expected or len(files) != len(indices) or any(p.stat().st_size == 0 for p in files):
             raise MediaError("Exported screenshots do not match selected presentation timestamps.")
         frames = []
-        for ordinal, (index, file) in enumerate(zip(indices, files), 1):
+        for ordinal, index, file in zip(ordinals, indices, files):
             name = f"frame-{ordinal:04d}"
             if source == (frame_dir / f"{name}.jpg").resolve():
                 raise MediaError("An output screenshot would overwrite the source.")
@@ -183,11 +214,14 @@ def extract_frames(source: Path, output_dir: Path, *, ffmpeg: str, ffprobe: str,
             frames.append({"id": name, "timestamp_seconds": points[index][1],
                            "image": f"frames/{name}.jpg", "reason": selected[index],
                            "change_score": round(scores[index], 6)})
+            if only_frames and ordinal < len(all_indices):
+                # Skipping a frame must not stretch this step to the next requested one.
+                frames[-1]["next_sample_seconds"] = points[all_indices[ordinal]][1]
     return frames
 
 
 def extract_audio(source: Path, output_dir: Path, *, ffmpeg: str, ffprobe: str | None = None) -> Path | None:
-    """Extract at most 30 minutes of local 16 kHz mono PCM; no audio is normal."""
+    """Stream at most two hours to local 16 kHz mono PCM; no audio is normal."""
     source = _source_path(source)
     executable = Path(ffmpeg)
     sibling = executable.with_name("ffprobe.exe" if executable.suffix.lower() == ".exe" else "ffprobe")
@@ -203,7 +237,7 @@ def extract_audio(source: Path, output_dir: Path, *, ffmpeg: str, ffprobe: str |
         wav = Path(temporary) / "audio.wav"
         _run(_input(ffmpeg, source) + ["-loglevel", "error", "-map", "0:a:0", "-vn", "-sn", "-dn",
              "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)],
-             timeout=min(600, max(60, metadata["duration_seconds"] + 30)))
+             timeout=min(7200, max(60, metadata["duration_seconds"] + 30)))
         if not wav.is_file() or wav.stat().st_size <= 44:
             raise MediaError("Audio extraction did not produce a nonempty PCM WAV.")
         wav.replace(target)
@@ -219,11 +253,17 @@ def _digest(path: Path) -> str:
 
 
 def _timeline_duration(metadata: dict) -> float:
+    if metadata.get('duration_normalized'):
+        return metadata['duration_seconds']
     origin = metadata["start_time_seconds"]
     streams = ["video", "audio"] if metadata["has_audio"] else ["video"]
     ends = [metadata[kind + "_start_seconds"] + metadata[kind + "_duration_seconds"] - origin
             for kind in streams if metadata.get(kind + "_duration_seconds") is not None]
-    return max(ends) if len(ends) == len(streams) else metadata["duration_seconds"] - max(origin, 0)
+    if len(ends) == len(streams):
+        return max(ends)
+    container = metadata.get('container_duration_seconds')
+    fallback = (container if container is not None else metadata["duration_seconds"]) - max(origin, 0)
+    return max([fallback, *ends])
 
 
 def ensure_playback_video(source: Path, output_dir: Path, *, ffmpeg: str, ffprobe: str,
@@ -293,7 +333,7 @@ def ensure_playback_video(source: Path, output_dir: Path, *, ffmpeg: str, ffprob
                        "-af", "aresample=async=1:first_pts=0", "-ar", "48000", "-ac", "2", "-b:a", "128k", "-movflags", "+faststart"]
             if hdr:
                 command += ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
-            _run(command + [str(encoded)], timeout=min(3600, max(120, metadata["duration_seconds"] * 8)))
+            _run(command + [str(encoded)], timeout=min(14400, max(120, metadata["duration_seconds"] * 8)))
             playback = probe_media(encoded, ffprobe)
             duration_delta = abs(_timeline_duration(playback) - _timeline_duration(metadata))
             start_delta = abs((playback["video_start_seconds"] - playback["start_time_seconds"])

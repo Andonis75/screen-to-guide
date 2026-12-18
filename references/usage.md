@@ -14,23 +14,53 @@
 .\scripts\run.ps1 --capabilities
 ```
 
-`--setup` 建立本地运行环境并准备依赖。教学模式不要求视觉大模型；软件录屏需要本地画面分析时，另外执行 `.\scripts\run.ps1 --prepare-model --kind vlm`。下载完成前不宣称对应分析能力已经就绪；以检查结果及一次实际推理为准。
+`--setup` 只安装依赖。教学模式使用字幕或本地 Whisper 转写和 OCR，可以跳过视觉模型。语音模型 `OpenVINO/whisper-base-fp16-ov` 存放在 `.runtime/models/whisper`。
 
-模型和默认参数的配置来源是 [`config.json`](../config.json)：
+### 选择软件录屏的视觉模型
 
-| 项目 | 默认值 |
-| --- | --- |
-| 视觉模型 | `OpenVINO/Qwen2.5-VL-7B-Instruct-int4-ov` |
-| 固定视觉模型 revision | `48494b1aceaf169fc276b912baa876aa0e43e535` |
-| 视觉模型位置 | `.runtime/models/vlm` |
-| 可选语音模型 | `OpenVINO/whisper-base-fp16-ov` |
-| 固定语音模型 revision | `84fbe975a79a8c996fd32c036558f29e2db6670f` |
-| 语音模型位置 | `.runtime/models/whisper` |
-| 设备 / 最多选帧 | `CPU` / `12` |
+只需准备一款。下表为首次下载的文件大小，运行内存还取决于画面尺寸、推理设备和系统负载。
 
-视觉模型资产约 5.18 GB，首次下载还需为依赖、缓存和输出预留额外空间。运行时使用 OpenVINO 与 OpenVINO GenAI 2026.4.1。它是 CPU 离线批处理方案，不承诺实时或毫秒级响应。当前已启用能力以 `--capabilities` 为准。
+| `--model-id` | OpenVINO INT4 模型 | 下载量 | 项目内目录 |
+| --- | --- | ---: | --- |
+| `qwen3.5` | Qwen3.5-4B（默认） | 3.58 GB | `.runtime/models/qwen3.5-4b-int4` |
+| `qwen3.8` | Qwen3.8-27B | 15.97 GB | `.runtime/models/qwen3.8-27b-int4` |
+| `qwen2.5` | Qwen2.5-VL-7B-Instruct | 5.19 GB | `.runtime/models/vlm` |
 
-只在用户的任务授权包含环境准备时执行下载。运行时缺模型不等于同意在线推理，也不应悄悄改用证据模式。
+在内存充足的电脑上选用 Qwen3.8 时，准备、检查和分析都指定同一个型号。首次准备后，检查和分析可以离线运行。
+
+```powershell
+.\scripts\run.ps1 --prepare-model --model-id qwen3.8
+.\scripts\run.ps1 --doctor --model-id qwen3.8
+.\scripts\run.ps1 "D:\录屏\操作演示.mp4" --model-id qwen3.8 --output-dir "D:\手册\操作演示"
+```
+
+也可以用安装包里的 9 秒演示片先试一张。下面的命令检查第 3 张截图，结果写入新的本地目录。
+
+```powershell
+.\scripts\run.ps1 ".\examples\synthetic-guide\source.mp4" --model-id qwen3.8 --low-memory --max-frames 3 --only-frame 3
+```
+
+打开生成目录中的 `steps.json`，查看 `processing.model`、`processing.analyzed_frames` 和 `steps[0].description`。这张图上显示的文件名是 `星河示例项目.pdf`，状态为“已生成”。将型号改成 `qwen3.5` 可使用默认模型做同样的检查。
+
+要复查已生成的 `frame-0009` 截图，可指定 `--only-frame 9`，将结果写入新目录。复查时使用同一原片及相同的 `--max-frames` 和 `--sample-interval`。这两个参数和源文件哈希记录在新版 `steps.json` 中。
+
+```powershell
+.\scripts\run.ps1 "D:\录屏\操作演示.mp4" --model-id qwen3.8 --max-frames 12 --sample-interval 1 --only-frame 9 --no-copy-video --output-dir "D:\手册\复查第9张"
+```
+
+编号从 1 开始，对应选出的截图，和视频秒数无关。多张可写成 `--only-frame 3 --only-frame 9`。程序重算抽帧位置，只导出、识别并分析指定截图，保留原编号、时间戳和该步结束点。指定截图可减少推理次数，仍须加载完整模型。若加 `--transcribe`，语音转写仍覆盖原片。
+
+遇到浅色弹窗遮住背景列表时，程序会尝试将弹窗和内部文字单独交给模型。查看 `steps.json` 中该帧的 `analysis_region.box` 可了解分析范围。截图文件保留全图，便于对照。
+
+内存有限时，优先使用 `qwen3.5`。CPU 录屏分析可追加 `--low-memory`，将 OpenVINO 视觉推理限制为单流、最多 4 个线程，把模型输入长边上限从 960 降至 512 像素。小字可能更难辨认，原图和 OCR 输入分辨率保持不变。此选项仍需加载完整权重。
+
+启用该选项后，Windows 会降低知行册推理进程的优先级。使用 Qwen3.8 时，知行册还会在物理内存紧张时请求回收本进程占用的内存页，可能增加耗时。详见[CPU 低内存模式](../docs/technical-design.md#cpu-低内存模式)。
+
+Windows 上用 `--doctor --model-id qwen3.8` 查看 `models.vlm.windows_memory`。其中 `available_physical_mib` 是可用物理内存，`available_commit_mib` 是系统当前还可向进程分配的提交额度。CPU 模式下若后者低于 18 GiB，程序会提示内存风险。这个提示参考了本机运行记录，不影响模型选择，也不保证高于该值就能运行。
+
+也可以传入 [config.json](../config.json) 中的完整模型仓库名。模型快照见[第三方说明](../THIRD_PARTY_NOTICES.md)。指定型号后，缺少权重或版本不符会在抽帧前报错。
+
+已有安装升级时可以保留 `.runtime`。未指定型号且默认模型目录尚未创建时，程序可复用已安装的 Qwen2.5-VL，并在输出中说明。Qwen3.8 占用内存较高，需要显式指定。用 `--doctor` 查看 `models.vlm` 中的型号、路径、缺失文件和版本问题。实际使用的型号记录在 `steps.json` 的 `processing.model`。模型只在显式执行准备命令时下载。
 
 ### 手动安装可选依赖前
 
@@ -80,15 +110,15 @@ python .\scripts\run.py --doctor
 python .\scripts\run.py "D:\录屏\操作演示.mp4" --output-dir "D:\手册\操作演示"
 ```
 
-不指定输出目录时，产物放在技能目录下 `.runtime/outputs/`。模型和运行依赖也保留在 `.runtime/`。录屏必须是本地可读取的视频文件；默认输入上限为 30 分钟、2 GiB。入口的 `--help` 是当前参数的直接依据。
+不指定输出目录时，产物放在技能目录下 `.runtime/outputs/`。模型和运行依赖也保留在 `.runtime/`。录屏必须是本地可读取的视频文件；默认输入上限为 2 小时、8 GiB。8 GiB 指文件大小，不是必须一次分配的内存。入口的 `--help` 是当前参数的直接依据。
 
 固定入口将 Hugging Face、uv、pip 和临时文件缓存设在本技能 `.runtime/cache/`；手动 pip 命令需先执行上面的公用前置块。新下载的 uv 管理 Python 放在 `.runtime/python/`，现有 Python 的基础解释器可以继续复用。程序只调整自身进程环境，不迁移用户既有共享缓存。
 
 `--prepare-model --kind vlm` 显式准备视觉模型，与不指定 `--kind` 的准备命令相同。OCR 使用包内 `vendor/` 自带的 PP-OCRv4 资源，无需单独付费服务。语音转写是可选项，未准备 ASR 模型时不要承诺已经具备转写能力。
 
-预置下载入口只管理 `config.json` 中固定的模型与 revision。传入不同于配置的 `--model-id` 会被拒绝，以免在同一目录混入其他权重；已经下载好的自定义 OpenVINO 视觉模型使用 `--model-dir` 指定独立目录，其兼容性需要实际运行验证。
+使用其他本地 OpenVINO 视觉模型时，用 `--model-dir` 指定独立目录。该参数与 `--model-id` 二选一。
 
-需要指定媒体工具路径时使用 `--ffmpeg "完整路径"` 和 `--ffprobe "完整路径"`。`--sample-interval` 调整候选画面采样间隔（秒，默认 `1.0`），`--max-frames` 限制最终保留的帧数；调小间隔或增大帧数可能增加处理耗时，不保证找回每个短暂动作。
+程序优先使用 PATH 中的 FFmpeg 和 ffprobe，也可将这两个程序放在项目的 `.runtime/bin/` 下。录屏入口还支持 `--ffmpeg "完整路径"` 和 `--ffprobe "完整路径"`。`--sample-interval` 调整候选画面采样间隔（秒，默认 `1.0`），`--max-frames` 限制最终保留的帧数。调小间隔或增大帧数会增加处理耗时，短暂动作仍需补看原片。
 
 默认附带浏览器播放副本：H.264、yuv420p、AAC 的 MP4 可直接复制；HEVC 或其他编码/容器在本机转为 H.264/AAC `playback.mp4`，最多 1080p、4 个转码线程，HDR 映射为 SDR。派生副本有压缩及可能的颜色变化，原视频与源截图保持原样。转码沿用抽帧的归零时间轴并检查时长及首帧偏移；`processing.playback` 记录校验结果、原/副本哈希和派生属性。转码失败会附上源文件并明确警告浏览器兼容性；截图和步骤仍可查看。`--no-copy-video` 同时跳过复制与转码。
 
@@ -116,6 +146,20 @@ python .\scripts\run.py "D:\录屏\操作演示.mp4" --output-dir "D:\手册\操
 `--no-subtitles` 禁用自动字幕选择，强制本地 ASR；此时需要准备语音模型。原有 `--transcript-json` 继续用于显式导入本项目逐段转写，不与 `--subtitle-file` 同时使用。转写来源、文件哈希、时间覆盖和是否实际执行 ASR 都保留在 `lesson-evidence.json`。
 
 `--resume` 根据源视频哈希、字幕来源和处理参数验证任务身份，并逐阶段检查产物：完整转写、提取音轨、原帧与联系表、OCR、播放副本。已完成且未变更的阶段复用；缺失或损坏的阶段重新生成。它只恢复本地材料处理，不自动恢复 Agent 的写作会话。旧版本未建立缓存的输出目录使用新目录重新准备；不要把无来源的文件当作有效缓存。
+
+长音轨每次读取最长 300 秒进行转写，教学模式保存已完成块供恢复，并把时间换算回整段视频。默认最多取 64–240 帧（随时长增加），可用 `--max-frames` 调整；这些概览帧不代替对关键命令的局部补采。0.3.0 材料缓存使用新流程版本，旧版本任务应使用新输出目录。长片还需要音轨、截图、播放副本和缓存磁盘空间；可用 `--no-copy-video` 跳过复制/转码副本。
+
+### 关键命令补采
+
+对输入完成后的几秒取原始候选帧，可选裁切终端区域：
+
+```powershell
+.\.runtime\venv\Scripts\python.exe -X utf8 scripts/extract_command_evidence.py `
+  "D:\视频\lesson.mp4" --start 210 --end 218 `
+  --crop 60,280,1000,300 --output-dir "D:\文档\lesson\analysis\command-1"
+```
+
+坐标以源视频像素为准，范围须在画面内；先查看原图再选择坐标。输出原帧、局部裁切及 `command-evidence.json`。选图分数不等于命令正确率；Agent 仍按 [命令证据流程](command-evidence.md) 核对后生成复制区。
 
 ### 可选公开链接获取
 

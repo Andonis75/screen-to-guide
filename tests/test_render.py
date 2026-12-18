@@ -1,5 +1,6 @@
 """Security and portability checks for the offline guide renderer."""
 import copy
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -9,6 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from screen_guide.render import render_guide
+from screen_guide.commands import command_review_sha256
 
 
 class RendererTests(unittest.TestCase):
@@ -266,6 +268,61 @@ class RendererTests(unittest.TestCase):
         data = json.loads(paths["json"].read_text(encoding="utf-8"))
         self.assertEqual(data["steps"][0]["playback_start_seconds"], data["steps"][0]["timestamp_seconds"])
         self.assertIn('id="step-list"', paths["html"].read_text(encoding="utf-8"))
+
+    def test_tutorial_commands_are_review_bound_and_markdown_download_matches_file(self):
+        manifest = self.tutorial_manifest()
+        manifest["source"]["sha256"] = "a" * 64
+        manifest["tutorial"]["command_evidence_required"] = True
+        (self.root / "frames").mkdir()
+        picture = self.root / "frames" / "01.jpg"
+        picture.write_bytes(b"source image")
+        code = 'python "report.py" --format "PDF"\n'
+        command = {"id": "export-report", "title": "导出报告", "language": "powershell", "code": code,
+                   "step_number": 2, "execution_context": "项目目录的 PowerShell", "expected_result": "生成 report.pdf。",
+                   "evidence": [{"image": "frames/01.jpg", "timestamp_seconds": 1.25,
+                                 "sha256": hashlib.sha256(picture.read_bytes()).hexdigest(), "source_sha256": "a" * 64}],
+                   "verification": {"status": "reviewed", "reviewer": "test", "notes": "对照原帧逐字符核对。",
+                                    "code_sha256": hashlib.sha256(code.encode()).hexdigest()}}
+        command["verification"]["content_sha256"] = command_review_sha256(command)
+        manifest["steps"][0]["commands"] = [command]
+        paths = render_guide(manifest, self.root)
+        markdown = paths["markdown"].read_text(encoding="utf-8")
+        page = paths["html"].read_text(encoding="utf-8")
+        downloaded = json.loads(re.search(r'<script id="guide-markdown" type="application/json">(.*?)</script>', page, re.S).group(1))
+        self.assertEqual(downloaded, markdown)
+        self.assertIn(code, markdown)
+        self.assertIn("function createCommandCard", page)
+        self.assertNotIn("/*__COMMAND_UI__*/", page)
+        command["code"] = code.replace("PDF", "DOCX")
+        with self.assertRaisesRegex(ValueError, "changed after review"):
+            render_guide(manifest, self.root)
+
+        # Windows text output must not turn an existing CRLF into CRCRLF;
+        # browser download and disk Markdown must have identical bytes.
+        command["code"] = 'python "report.py" `\r\n  --format "PDF"\r\n'
+        command["verification"]["code_sha256"] = hashlib.sha256(command["code"].encode()).hexdigest()
+        command["verification"]["content_sha256"] = command_review_sha256(command)
+        paths = render_guide(manifest, self.root)
+        page = paths["html"].read_text(encoding="utf-8")
+        downloaded = json.loads(re.search(r'<script id="guide-markdown" type="application/json">(.*?)</script>', page, re.S).group(1))
+        raw_markdown = paths["markdown"].read_bytes()
+        self.assertEqual(downloaded.encode("utf-8"), raw_markdown)
+        self.assertIn(command["code"].encode("utf-8"), raw_markdown)
+        self.assertNotIn(b"\r\r\n", raw_markdown)
+
+        earlier = copy.deepcopy(command)
+        earlier.update(id="earlier-command", step_number=1)
+        earlier["verification"]["content_sha256"] = command_review_sha256(earlier)
+        manifest["steps"][0]["commands"].append(earlier)
+        with self.assertRaisesRegex(ValueError, "must not decrease"):
+            render_guide(manifest, self.root)
+
+    def test_command_evidence_required_flags_must_be_boolean(self):
+        for flag in (None, "true", 1, []):
+            manifest = self.tutorial_manifest()
+            manifest["tutorial"]["command_evidence_required"] = flag
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                render_guide(manifest, self.root)
 
     def test_rejects_symlink_escape_when_supported(self):
         outside = self.root.parent / (self.root.name + "-outside")

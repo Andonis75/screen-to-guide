@@ -17,6 +17,14 @@ from screen_guide import media
 
 
 class MediaUnitTests(unittest.TestCase):
+    def test_local_media_tools_only_fill_missing_path_entries(self):
+        with mock.patch.object(media.shutil, "which", side_effect=[None, "local/ffmpeg", "system/ffprobe", None]) as which:
+            self.assertEqual(media.find_tool("ffmpeg"), "local/ffmpeg")
+            self.assertEqual(Path(which.call_args.kwargs["path"]).name, "bin")
+            self.assertEqual(media.find_tool("ffprobe"), "system/ffprobe")
+            self.assertIsNone(media.find_tool("missing/path/ffprobe"))
+            self.assertEqual(which.call_count, 4)
+
     def test_remote_and_missing_input(self):
         for source in ("https://example.org/video.mp4", "file:///video.mp4", "missing-video.mp4"):
             with self.subTest(source=source), self.assertRaises(media.MediaError):
@@ -39,10 +47,10 @@ class MediaUnitTests(unittest.TestCase):
         self.assertEqual(set(media._select(points, [0] * 10, 3, .08)), {0, 4, 9})
 
     def test_resource_bounds(self):
-        for maximum in (0, 97, True, 1.5):
+        for maximum in (0, media.MAX_FRAMES + 1, True, 1.5):
             with self.subTest(maximum=maximum), self.assertRaises(media.MediaError):
                 media.extract_frames("missing.mp4", ".", ffmpeg="ffmpeg", ffprobe="ffprobe", max_frames=maximum)
-        for interval in (0, -1, float("nan"), float("inf"), 1801):
+        for interval in (0, -1, float("nan"), float("inf"), media.MAX_DURATION_SECONDS + 1):
             with self.subTest(interval=interval), self.assertRaises(media.MediaError):
                 media.extract_frames("missing.mp4", ".", ffmpeg="ffmpeg", ffprobe="ffprobe", sample_interval=interval)
 
@@ -50,12 +58,51 @@ class MediaUnitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "source.mp4"
             path.write_bytes(b"fixture")
-            for duration in (0, 1801, float("nan")):
+            for duration in (0, media.MAX_DURATION_SECONDS + 1, float("nan")):
                 payload = {"format": {"duration": str(duration)}, "streams": [
                     {"codec_type": "video", "width": 640, "height": 360}]}
                 with mock.patch.object(media, "_run", return_value=subprocess.CompletedProcess([], 0, json.dumps(payload).encode(), b"")):
                     with self.assertRaises(media.MediaError):
                         media.probe_media(path, "ffprobe")
+
+    def test_two_hour_boundary_and_eight_gib_are_supported(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'source.mp4'
+            path.write_bytes(b'fixture')
+            payload = {'format': {'duration': '7200'}, 'streams': [
+                {'codec_type': 'video', 'width': 1920, 'height': 1080}]}
+            with mock.patch.object(media, '_run', return_value=subprocess.CompletedProcess([], 0, json.dumps(payload).encode(), b'')):
+                self.assertEqual(media.probe_media(path, 'ffprobe')['duration_seconds'], 7200)
+        self.assertEqual(media.MAX_FILE_BYTES, 8 * 1024 ** 3)
+
+    def test_source_file_size_guard_accepts_eight_gib_and_rejects_larger(self):
+        from types import SimpleNamespace
+        with mock.patch.object(Path, 'is_file', return_value=True):
+            with mock.patch.object(Path, 'stat', return_value=SimpleNamespace(st_size=8 * 1024 ** 3)):
+                media._source_path(Path('large.mp4'))
+            with mock.patch.object(Path, 'stat', return_value=SimpleNamespace(st_size=8 * 1024 ** 3 + 1)):
+                with self.assertRaises(media.MediaError):
+                    media._source_path(Path('large.mp4'))
+
+    def test_duration_limit_uses_normalized_timeline_with_shifted_pts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'shifted.mkv'
+            path.write_bytes(b'fixture')
+            for known_stream_duration in (False, True):
+                payload = {'format': {'duration': '7205', 'start_time': '5'}, 'streams': [
+                    {'codec_type': 'video', 'width': 640, 'height': 360, 'start_time': '5'}]}
+                if known_stream_duration:
+                    payload['streams'][0]['duration'] = '7200'
+                with mock.patch.object(media, '_run', return_value=subprocess.CompletedProcess([], 0, json.dumps(payload).encode(), b'')):
+                    metadata = media.probe_media(path, 'ffprobe')
+                    self.assertEqual(metadata['duration_seconds'], 7200)
+                    self.assertEqual(metadata['container_duration_seconds'], 7205)
+                    self.assertEqual(media._timeline_duration(metadata), 7200)
+            payload['format']['duration'] = '7206'
+            payload['streams'][0]['duration'] = '7201'
+            with mock.patch.object(media, '_run', return_value=subprocess.CompletedProcess([], 0, json.dumps(payload).encode(), b'')):
+                with self.assertRaises(media.MediaError):
+                    media.probe_media(path, 'ffprobe')
 
     def test_timeout_and_tool_failure(self):
         with mock.patch.object(media.subprocess, "run", side_effect=subprocess.TimeoutExpired("ffmpeg", 1)):
@@ -152,6 +199,20 @@ class MediaIntegrationTests(unittest.TestCase):
         bounded = media.extract_frames(self.ui, self.root / "small-ui-three", ffmpeg=self.ffmpeg, ffprobe=self.ffprobe,
                                        max_frames=3, sample_interval=.5)
         self.assertEqual([frame["timestamp_seconds"] for frame in bounded], [0, 1, 2.5])
+
+    def test_two_hour_engineering_fixture_preserves_late_evidence(self):
+        source = self.root / 'two-hour-low-resolution.mp4'
+        self._ffmpeg(['-f', 'lavfi', '-i', 'color=white:size=160x90:rate=1:duration=7200',
+                      '-vf', "drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill:enable='gte(t,7170)'",
+                      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', str(source)])
+        self.assertEqual(media.probe_media(source, self.ffprobe)['duration_seconds'], 7200)
+        frames = media.extract_frames(source, self.root / 'two-hour-evidence', ffmpeg=self.ffmpeg,
+                                      ffprobe=self.ffprobe, max_frames=240)
+        self.assertLessEqual(len(frames), 240)
+        self.assertEqual(frames[0]['timestamp_seconds'], 0)
+        self.assertGreaterEqual(frames[-1]['timestamp_seconds'], 7190)
+        self.assertTrue(any(frame['timestamp_seconds'] > 1800 for frame in frames))
+        self.assertTrue(all((self.root / 'two-hour-evidence' / frame['image']).is_file() for frame in frames))
 
     def test_playback_preserves_vfr_pts_and_normalizes_input_origin(self):
         for name, source in (("vfr", self.vfr), ("offset", self.shifted)):

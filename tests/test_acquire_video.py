@@ -74,7 +74,7 @@ class AcquisitionTests(unittest.TestCase):
         return FakeYDL()
 
     def run_acquire(self, factory=None):
-        with patch.object(acquisition.shutil, 'which', side_effect=lambda name: name), \
+        with patch.object(acquisition.media, 'find_tool', side_effect=lambda name: name), \
              patch.object(acquisition.media, 'probe_media', return_value=self.probe), \
              patch.object(acquisition.media, '_run'):
             return acquisition.acquire(self.options, factory or self.factory)
@@ -100,7 +100,7 @@ class AcquisitionTests(unittest.TestCase):
 
     def test_metadata_rejects_playlist_live_unbounded_drm_and_oversized(self):
         for changes in ({'_type': 'playlist'}, {'entries': []}, {'is_live': True}, {'has_drm': True},
-                        {'duration': None}, {'duration': float('nan')}, {'duration': 1801},
+                        {'duration': None}, {'duration': float('nan')}, {'duration': acquisition.media.MAX_DURATION_SECONDS + 1},
                         {'filesize': acquisition.media.MAX_FILE_BYTES + 1}, {'height': 2160}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 acquisition.validate_info(dict(self.info, **changes))
@@ -214,7 +214,7 @@ class AcquisitionTests(unittest.TestCase):
                 self.assertEqual(state['phase'], 'verification')
 
     def test_decode_failure_preserves_file_but_never_marks_success(self):
-        with patch.object(acquisition.shutil, 'which', side_effect=lambda name: name), \
+        with patch.object(acquisition.media, 'find_tool', side_effect=lambda name: name), \
              patch.object(acquisition.media, 'probe_media', return_value=self.probe), \
              patch.object(acquisition.media, '_run', side_effect=acquisition.media.MediaError('decode error')):
             with self.assertRaisesRegex(ValueError, 'decode error'):
@@ -229,7 +229,7 @@ class AcquisitionTests(unittest.TestCase):
         self.run_acquire()
         callback = self.calls[0]['progress_hooks'][0]
         callback({'filename': 'video.mp4', 'downloaded_bytes': acquisition.media.MAX_FILE_BYTES - 10})
-        with self.assertRaisesRegex(ValueError, '2GiB'):
+        with self.assertRaisesRegex(ValueError, '8GiB'):
             callback({'filename': 'audio.m4a', 'downloaded_bytes': 20})
         subtitle_callback = self.calls[1]['progress_hooks'][0]
         with self.assertRaisesRegex(ValueError, '16MiB'):

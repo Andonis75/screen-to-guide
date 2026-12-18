@@ -14,6 +14,8 @@ from pathlib import Path
 import re
 from urllib.parse import quote, urlsplit
 
+from screen_guide.commands import command_markdown, validate_commands
+
 
 def _text(value, name, *, nonempty=False):
     if not isinstance(value, str) or (nonempty and not value.strip()):
@@ -128,6 +130,10 @@ def validate_lesson(manifest, output_dir):
             "quick_overview": _quick_overview(manifest.get("quick_overview", [])),
             "prerequisites": _texts(manifest.get("prerequisites", []), "prerequisites"),
             "sections": [], "glossary": [], "references": []}
+    strict_commands = manifest.get("command_evidence_required", False)
+    if not isinstance(strict_commands, bool):
+        raise ValueError("command_evidence_required must be boolean")
+    data["command_evidence_required"] = strict_commands
     if manifest.get("video") is not None:
         data["video"] = _media(manifest["video"], root, "video")
     sections = _array(manifest.get("sections"), "sections")
@@ -143,7 +149,7 @@ def validate_lesson(manifest, output_dir):
         ids.add(section_id)
         start = _seconds(section.get("start_seconds"), prefix + ".start_seconds")
         end = _seconds(section.get("end_seconds"), prefix + ".end_seconds")
-        if end < start or end > duration or start < previous_end:
+        if end <= start or end > duration or start < previous_end:
             raise ValueError("Sections must be ordered, non-overlapping, and within source duration")
         previous_end = end
         item = {"id": section_id, "title": _text(section.get("title"), prefix + ".title", nonempty=True),
@@ -152,7 +158,13 @@ def validate_lesson(manifest, output_dir):
                 "bullets": _texts(section.get("bullets", []), prefix + ".bullets"),
                 "steps": _texts(section.get("steps", []), prefix + ".steps"),
                 "code_blocks": [], "images": [], "note": _text(section.get("note", ""), prefix + ".note")}
-        for block in _array(section.get("code_blocks", []), prefix + ".code_blocks"):
+        blocks = _array(section.get("code_blocks", []), prefix + ".code_blocks")
+        if strict_commands and blocks:
+            raise ValueError("Use evidence-linked commands instead of code_blocks in a verified command guide")
+        item["commands"] = validate_commands(
+            section.get("commands", []), root, source_data,
+            step_count=len(item["steps"]), start_seconds=start, end_seconds=end)
+        for block in blocks:
             _object(block, "code block")
             language = _text(block.get("language", ""), "code language")
             if not re.fullmatch(r"[a-zA-Z0-9_+#.\-]{0,40}", language):
@@ -162,8 +174,8 @@ def validate_lesson(manifest, output_dir):
         for image in _array(section.get("images", []), prefix + ".images"):
             _object(image, "image")
             timestamp = _seconds(image.get("timestamp_seconds"), "image.timestamp_seconds")
-            if timestamp < previous_image or timestamp > end:
-                raise ValueError("Images must be chronological and within their chapter interval")
+            if timestamp < previous_image or timestamp >= end:
+                raise ValueError("Images must be chronological and before their chapter end")
             previous_image = timestamp
             item["images"].append({"path": _media(image.get("path"), root, "image"),
                                    "timestamp_seconds": timestamp,
@@ -225,6 +237,10 @@ def lesson_markdown(data):
             lines += ["### 动手步骤", ""]
             lines += [f"{n}. " + _md(text).replace("\n", "\n   ")
                       for n, text in enumerate(section["steps"], 1)] + [""]
+        for command in section.get("commands", []):
+            # Standalone fenced blocks preserve multiline commands exactly;
+            # command headings retain their explicit operation-step number.
+            lines += command_markdown(command)
         for block in section["code_blocks"]:
             runs = re.findall(r"`+", block["code"])
             fence = "`" * max(3, max(map(len, runs), default=0) + 1)
@@ -265,12 +281,14 @@ def render_lesson(manifest, output_dir, *, overwrite_guide=False):
     serialized = json.dumps({"lesson": reading_data, "markdown": markdown}, ensure_ascii=False, allow_nan=False)
     embedded = serialized.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
     template = (Path(__file__).resolve().parents[1] / "assets" / "lesson.html").read_text(encoding="utf-8")
+    command_ui = (Path(__file__).resolve().parents[1] / "assets" / "command-ui.js").read_text(encoding="utf-8")
+    template = template.replace("/*__COMMAND_UI__*/", command_ui)
     replacements = {"__LESSON_TITLE__": html.escape(data["title"], quote=True), "__LESSON_DATA__": embedded}
     page = re.sub(r"__LESSON_TITLE__|__LESSON_DATA__", lambda match: replacements[match.group()], template)
     root.mkdir(parents=True, exist_ok=True)
     for key, content in (("html", page), ("markdown", markdown),
                          ("json", json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n")):
-        paths[key].write_text(content, encoding="utf-8")
+        paths[key].write_text(content, encoding="utf-8", newline="\n")
     return paths
 
 

@@ -50,6 +50,19 @@ class LessonMaterialTests(unittest.TestCase):
         self.assertEqual(rows[-1]["end_seconds"], 95)
         self.assertEqual(rows[-1]["frame_ids"], ["last"])
 
+    def test_long_lesson_budget_scales_and_full_coverage_index_reaches_two_hours(self):
+        self.assertEqual(lesson.frame_budget(600), 64)
+        self.assertEqual(lesson.frame_budget(3600), 120)
+        self.assertEqual(lesson.frame_budget(7200), 240)
+        self.assertEqual(lesson.frame_budget(7200, 12), 12)
+        frames = [{'id': 'tail', 'timestamp_seconds': 7199}]
+        transcript = [{'start_seconds': 6900, 'end_seconds': 7200, 'text': 'last window'}]
+        rows = lesson.coverage_index(7200, frames, transcript)
+        self.assertEqual(len(rows), 240)
+        self.assertEqual(rows[-1]['end_seconds'], 7200)
+        self.assertEqual(rows[-1]['frame_ids'], ['tail'])
+        self.assertEqual(rows[-1]['transcript_indices'], [0])
+
     def test_transcript_import_rejects_invalid_or_out_of_range_times(self):
         valid = {"start_seconds": 0, "end_seconds": 10, "text": "all text"}
         self.assertEqual(lesson.validate_transcript({"transcript": [valid]}, 10), [valid])
@@ -76,7 +89,7 @@ class LessonMaterialTests(unittest.TestCase):
         options = SimpleNamespace(input=str(self.source), output_dir=str(output), max_frames=1,
                                   no_ocr=True, transcript_json=str(imported))
         source_hash = lesson.sha256(self.source)
-        with patch.object(lesson.shutil, "which", return_value="local-tool"), \
+        with patch.object(lesson.media, "find_tool", return_value="local-tool"), \
              patch.object(lesson.media, "probe_media", return_value={"has_audio": True, "duration_seconds": 10}), \
              patch.object(lesson.media, "extract_audio") as audio, \
              patch.object(lesson.inference, "transcribe") as asr, \

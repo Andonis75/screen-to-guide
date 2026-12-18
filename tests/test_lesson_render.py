@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 from html.parser import HTMLParser
 import importlib.util
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -13,6 +14,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
 SCRIPT = ROOT / "scripts" / "render_lesson.py"
 SPEC = importlib.util.spec_from_file_location("render_lesson_under_test", SCRIPT)
 renderer = importlib.util.module_from_spec(SPEC)
@@ -169,6 +171,90 @@ class LessonRendererTests(unittest.TestCase):
         renderer.render_lesson(self.manifest, self.output)
         self.assertNotIn("## 先看重点", self.read_outputs()["guide.md"])
 
+    def command_manifest(self):
+        manifest = copy.deepcopy(self.manifest)
+        code = 'python -c "print(\'hello world\')"\n'
+        chapter = manifest["sections"][0]
+        chapter["steps"] = ["在 PowerShell 中输出测试文字。"]
+        chapter["code_blocks"] = []
+        manifest["command_evidence_required"] = True
+        chapter["commands"] = [{
+            "id": "print-test", "title": "输出测试文字", "language": "powershell", "code": code,
+            "step_number": 1, "execution_context": "PowerShell；任意工作目录；已安装 Python",
+            "expected_result": "显示 hello world", "replacements": [],
+            "evidence": [{"image": "frames/chapter 1.png", "timestamp_seconds": 5,
+                          "sha256": hashlib.sha256(b"local-image-fixture").hexdigest(),
+                          "source_sha256": "a" * 64}],
+            "verification": {"status": "reviewed", "code_sha256": hashlib.sha256(code.encode("utf-8")).hexdigest(),
+                             "reviewer": "fixture-review", "notes": "工程测试用命令与证据绑定，不代表真实视频识别。"},
+        }]
+        from screen_guide.commands import command_review_sha256
+        command = chapter["commands"][0]
+        command["verification"]["content_sha256"] = command_review_sha256(command)
+        return manifest
+
+    def test_reviewed_commands_survive_html_markdown_and_json_without_modification(self):
+        manifest = self.command_manifest()
+        expected = manifest["sections"][0]["commands"][0]
+        renderer.render_lesson(manifest, self.output)
+        outputs = self.read_outputs()
+        saved = json.loads(outputs["lesson.json"])
+        self.assertEqual(saved["sections"][0]["commands"][0]["code"], expected["code"])
+        parser = PageParser()
+        parser.feed(outputs["guide.html"])
+        payload = json.loads("".join(parser.payload))
+        self.assertEqual(payload["lesson"]["sections"][0]["commands"][0]["code"], expected["code"])
+        self.assertEqual(payload["markdown"], outputs["guide.md"])
+        self.assertIn(expected["code"], outputs["guide.md"])
+        self.assertIn("createCommandCard", outputs["guide.html"])
+        self.assertNotIn("/*__COMMAND_UI__*/", outputs["guide.html"])
+
+    def test_changed_command_evidence_or_step_rejects_render(self):
+        mutations = [lambda c: c.update(code=c["code"] + " --wrong"),
+                     lambda c: c.update(step_number=2),
+                     lambda c: c["evidence"][0].update(timestamp_seconds=11),
+                     lambda c: c["evidence"][0].update(source_sha256="b" * 64),
+                     lambda c: c["evidence"][0].update(sha256="b" * 64),
+                     lambda c: c["verification"].update(status="pending")]
+        for mutate in mutations:
+            with self.subTest(mutation=mutate):
+                manifest = self.command_manifest()
+                mutate(manifest["sections"][0]["commands"][0])
+                self.assert_rejected_without_guides(manifest)
+
+    def test_strict_command_guides_reject_legacy_unreviewed_code_blocks(self):
+        manifest = self.command_manifest()
+        manifest["sections"][0]["code_blocks"] = [{"language": "powershell", "code": "unreviewed"}]
+        self.assert_rejected_without_guides(manifest)
+
+    def test_crlf_command_survives_disk_and_browser_markdown_byte_for_byte(self):
+        from screen_guide.commands import command_review_sha256
+        manifest = self.command_manifest()
+        command = manifest["sections"][0]["commands"][0]
+        command["code"] = 'python "script.py" `\r\n  --label "中文 引号"\r\n'
+        command["verification"]["code_sha256"] = hashlib.sha256(command["code"].encode("utf-8")).hexdigest()
+        command["verification"]["content_sha256"] = command_review_sha256(command)
+        renderer.render_lesson(manifest, self.output)
+        markdown = (self.output / "guide.md").read_bytes()
+        parser = PageParser()
+        parser.feed((self.output / "guide.html").read_text(encoding="utf-8"))
+        payload = json.loads("".join(parser.payload))
+        self.assertIn(command["code"].encode("utf-8"), markdown)
+        self.assertNotIn(b"\r\r\n", markdown)
+        self.assertEqual(markdown, payload["markdown"].encode("utf-8"))
+        self.assertEqual(command["code"], payload["lesson"]["sections"][0]["commands"][0]["code"])
+
+    def test_rejects_reversed_command_order_instead_of_rendering_different_sequences(self):
+        from screen_guide.commands import command_review_sha256
+        manifest = self.command_manifest()
+        chapter = manifest["sections"][0]
+        chapter["steps"].append("完成第二项操作。")
+        later = copy.deepcopy(chapter["commands"][0])
+        later.update(id="later-command", step_number=2)
+        later["verification"]["content_sha256"] = command_review_sha256(later)
+        chapter["commands"].insert(0, later)
+        self.assert_rejected_without_guides(manifest)
+
     def test_code_fence_preserves_code_with_long_backtick_runs(self):
         code = "# exact code\n```markdown\ntext\n```\n````\n<script>code only</script>"
         self.manifest["sections"][0]["code_blocks"] = [{"language": "python", "code": code}]
@@ -212,6 +298,7 @@ class LessonRendererTests(unittest.TestCase):
         mutations = [
             ("negative chapter", lambda m: m["sections"][0].update(start_seconds=-1)),
             ("reversed chapter", lambda m: m["sections"][0].update(start_seconds=11)),
+            ("empty chapter", lambda m: m["sections"][1].update(start_seconds=20)),
             ("overlapping chapters", lambda m: m["sections"][1].update(start_seconds=9)),
             ("beyond duration", lambda m: m["sections"][1].update(end_seconds=21)),
             ("boolean time", lambda m: m["sections"][0].update(start_seconds=True)),
@@ -219,6 +306,7 @@ class LessonRendererTests(unittest.TestCase):
             ("infinite duration", lambda m: m["source"].update(duration_seconds=float("inf"))),
             ("early image", lambda m: m["sections"][0].update(start_seconds=6)),
             ("late image", lambda m: m["sections"][0]["images"][0].update(timestamp_seconds=11)),
+            ("image exactly at chapter end", lambda m: m["sections"][0]["images"][0].update(timestamp_seconds=10)),
             ("unordered images", lambda m: m["sections"][0]["images"].extend(
                 [{"path": "frames/chapter 1.png", "timestamp_seconds": 4}])),
         ]

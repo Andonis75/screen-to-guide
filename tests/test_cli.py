@@ -26,6 +26,139 @@ def invoke(arguments):
 
 
 class CLIUnitTests(unittest.TestCase):
+    def test_low_memory_priority_only_changes_current_worker_and_restores_on_failure(self):
+        class Kernel:
+            def __init__(self):
+                self.level, self.priority, self.handles = 5, 0x20, []
+
+            def GetProcessInformation(self, handle, kind, data, size):
+                self.handles.append(handle.value)
+                data._obj.value = self.level
+                return True
+
+            def SetProcessInformation(self, handle, kind, data, size):
+                self.handles.append(handle.value)
+                self.level = data._obj.value
+                return True
+
+            def GetPriorityClass(self, handle):
+                self.handles.append(handle.value)
+                return self.priority
+
+            def SetPriorityClass(self, handle, priority):
+                self.handles.append(handle.value)
+                self.priority = priority
+                return True
+
+        import ctypes
+        api = Kernel()
+        with mock.patch("screen_guide.memory._windows_kernel", return_value=api):
+            with cli.inference_priority(False):
+                self.assertEqual(api.handles, [])
+            with self.assertRaisesRegex(RuntimeError, "inference"):
+                with cli.inference_priority(True):
+                    self.assertEqual((api.level, api.priority), (3, 0x4000))
+                    raise RuntimeError("inference failed")
+            self.assertEqual((api.level, api.priority), (5, 0x20))
+            self.assertEqual(set(api.handles), {ctypes.c_void_p(-1).value})
+            api.level, api.priority = 1, 0x40
+            with cli.inference_priority(True):
+                self.assertEqual((api.level, api.priority), (1, 0x40))
+
+    def test_low_memory_priority_is_optional(self):
+        for kernel in (None, object()):
+            with mock.patch("screen_guide.memory._windows_kernel", return_value=kernel):
+                with cli.inference_priority(True):
+                    pass
+
+    def test_new_installs_use_the_smaller_visual_model_by_default(self):
+        default = cli.pinned_model(cli.configuration(), "vlm")
+        self.assertEqual(default["model_id"], "OpenVINO/Qwen3.5-4B-int4-ov")
+        self.assertEqual(default["alias"], "qwen3.5")
+
+    def test_windows_memory_advice_is_specific_to_large_cpu_model(self):
+        with mock.patch.object(cli, "windows_memory", return_value={
+                "available_physical_mib": 12000, "available_commit_mib": 15000}):
+            result = cli.memory_advice({"alias": "qwen3.8"}, "CPU")
+            self.assertEqual(result["available_commit_mib"], 15000)
+            self.assertIn("qwen3.5", result["warning"])
+            self.assertIsNone(cli.memory_advice({"alias": "qwen3.5"}, "CPU"))
+            self.assertIsNone(cli.memory_advice({"alias": "qwen3.8"}, "GPU"))
+        with mock.patch.object(cli, "windows_memory", return_value=None):
+            self.assertIsNone(cli.memory_advice({"alias": "qwen3.8"}, "CPU"))
+        with mock.patch.object(cli, "windows_memory", return_value={
+                "available_physical_mib": 25000, "available_commit_mib": 24000}):
+            self.assertNotIn("warning", cli.memory_advice({"alias": "qwen3.8"}, "CPU"))
+
+    def test_low_memory_is_cpu_only_and_preserves_user_thread_setting(self):
+        import os
+        with mock.patch.dict(os.environ, {"OPENBLAS_NUM_THREADS": "2"}):
+            for flags in (["--device", "GPU"], ["--mode", "evidence"]):
+                code, result, _ = invoke(["missing.mp4", "--low-memory", *flags])
+                self.assertEqual(code, 1)
+                self.assertIn("--low-memory", result["error"])
+            self.assertEqual(os.environ["OPENBLAS_NUM_THREADS"], "2")
+
+    def test_model_id_selects_the_same_snapshot_for_check_and_analysis(self):
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict("os.environ"), \
+                mock.patch.object(tempfile, "tempdir", tempfile.gettempdir()), mock.patch.object(cli, "ROOT", Path(temporary)), \
+                mock.patch.object(cli, "configuration", return_value=json.loads(
+                    (SCRIPTS.parent / "config.json").read_text(encoding="utf-8"))):
+            (cli.ROOT / "requirements.txt").write_text("", encoding="utf-8")
+            code, result, _ = invoke(["--doctor", "--model-id", "qwen3.8"])
+            self.assertEqual(code, 0)
+            vlm = result["models"]["vlm"]
+            self.assertEqual(vlm["model_id"], "OpenVINO/Qwen3.8-27B-int4-ov")
+            self.assertFalse(vlm["assets_present"])
+            self.assertIn("openvino_vision_embeddings_pos_model.bin", vlm["missing"])
+            self.assertIn("openvino_vision_embeddings_merger_model.xml", vlm["missing"])
+            code, result, _ = invoke(["missing.mp4", "--model-id", vlm["model_id"]])
+            self.assertEqual(code, 1)
+            self.assertIn("--prepare-model --model-id qwen3.8", result["error"])
+            code, result, _ = invoke(["--doctor", "--model-id", "not-a-preset"])
+            self.assertEqual(code, 1)
+            self.assertIn("固定模型", result["error"])
+
+    def test_only_an_implicit_selection_can_reuse_a_complete_older_install(self):
+        config = cli.configuration()
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(cli, "ROOT", Path(temporary)):
+            options = cli.parser().parse_args(["--doctor", "--model-id", "qwen2.5"])
+            legacy = cli.visual_model_state(options, config)
+            directory = Path(legacy["path"])
+            directory.mkdir(parents=True)
+            for name in legacy["missing"]:
+                (directory / name).write_bytes(b"test")
+            (directory / "config.json").write_text('{"model_type": "qwen2_5_vl"}')
+            source = {"repo_id": legacy["model_id"], "revision": legacy["revision"]}
+            (directory / "model_source.json").write_text(json.dumps(source))
+            default = cli.visual_model_state(cli.parser().parse_args([]), config)
+            self.assertTrue(default["assets_present"])
+            self.assertEqual(default["model_id"], legacy["model_id"])
+            self.assertTrue(default["fallback"])
+            explicit = cli.visual_model_state(cli.parser().parse_args(["--model-id", "qwen3.8"]), config)
+            self.assertFalse(explicit["assets_present"])
+            self.assertNotEqual(explicit["path"], legacy["path"])
+            source["revision"] = "different-snapshot"
+            (directory / "model_source.json").write_text(json.dumps(source))
+            self.assertFalse(cli.visual_model_state(options, config)["assets_present"])
+
+    def test_large_model_requires_an_explicit_request_even_if_installed(self):
+        config = cli.configuration()
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(cli, "ROOT", Path(temporary)):
+            explicit = cli.parser().parse_args(["--model-id", "qwen3.8"])
+            state = cli.visual_model_state(explicit, config)
+            directory = Path(state["path"])
+            directory.mkdir(parents=True)
+            for name in state["missing"]:
+                (directory / name).write_bytes(b"test")
+            (directory / "config.json").write_text('{"model_type": "qwen3_5"}')
+            (directory / "model_source.json").write_text(json.dumps(
+                {"repo_id": state["model_id"], "revision": state["revision"]}))
+            self.assertTrue(cli.visual_model_state(explicit, config)["assets_present"])
+            default = cli.visual_model_state(cli.parser().parse_args([]), config)
+            self.assertEqual(default["alias"], "qwen3.5")
+            self.assertFalse(default["assets_present"])
+
     def test_missing_model_fails_before_extracting_or_creating_output(self):
         with tempfile.TemporaryDirectory() as temporary:
             destination = Path(temporary) / "must-not-exist"
@@ -136,6 +269,41 @@ class CLIIntegrationTests(unittest.TestCase):
         self.assertEqual(manifest["transcript"], [])
         self.assertTrue(any("没有音轨" in warning for warning in result["warnings"]))
         self.assertFalse((destination / "source.mp4").exists())
+
+    def test_selected_frame_preserves_source_id_time_and_end(self):
+        args = [str(self.source), "--mode", "evidence", "--no-ocr", "--no-copy-video",
+                "--max-frames", "3", "--sample-interval", ".5"]
+        full, focus = self.root / "full", self.root / "focus"
+        code, _, errors = invoke(args + ["--output-dir", str(full)])
+        self.assertEqual(code, 0, errors)
+        baseline = json.loads((full / "steps.json").read_text(encoding="utf-8"))
+        code, result, errors = invoke(args + ["--only-frame", "2", "--output-dir", str(focus)])
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(result["frame_count"], 1)
+        self.assertIsNone(result["model"])
+        actual = json.loads((focus / "steps.json").read_text(encoding="utf-8"))
+        self.assertEqual(actual["frames"], baseline["frames"][1:2])
+        self.assertEqual(actual["steps"][0]["end_seconds"], baseline["frames"][2]["timestamp_seconds"])
+        self.assertEqual(actual["processing"]["selected_frame_ids"], ["frame-0002"])
+        self.assertEqual(actual["processing"]["skill_version"], cli.configuration()["version"])
+        name = actual["frames"][0]["image"]
+        self.assertEqual(cli.sha256(focus / name), cli.sha256(full / name))
+        self.assertEqual(list((focus / "frames").iterdir()), [focus / name])
+        code, result, _ = invoke(args + ["--only-frame", "4", "--output-dir", str(self.root / "outside")])
+        self.assertEqual(code, 1)
+        self.assertIn("--only-frame", result["error"])
+
+    def test_frame_filter_keeps_order_without_extending_steps_across_gaps(self):
+        out = self.root / "two-frames"
+        args = [str(self.source), "--mode", "evidence", "--no-ocr", "--no-copy-video",
+                "--max-frames", "3", "--sample-interval", ".5", "--output-dir", str(out)]
+        code, _, errors = invoke(args + ["--only-frame", "3", "--only-frame", "1", "--only-frame", "3"])
+        self.assertEqual(code, 0, errors)
+        data = json.loads((out / "steps.json").read_text(encoding="utf-8"))
+        self.assertEqual([f["id"] for f in data["frames"]], ["frame-0001", "frame-0003"])
+        first, last = data["steps"]
+        self.assertLess(first["end_seconds"], last["timestamp_seconds"])
+        self.assertEqual(last["end_seconds"], data["source"]["duration_seconds"])
 
 
 if __name__ == "__main__":

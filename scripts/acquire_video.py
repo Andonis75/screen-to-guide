@@ -16,7 +16,6 @@ import math
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -114,11 +113,11 @@ def validate_info(info):
         raise ValueError('该媒体标记为 DRM 内容，请提供可正常读取的本地视频。')
     duration = info.get('duration')
     if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(duration) or not 0 < duration <= media.MAX_DURATION_SECONDS:
-        raise ValueError('视频需有明确时长且不超过30分钟；较长课程请先分段。')
+        raise ValueError('视频需有明确时长且不超过2小时；更长课程请先分段。')
     selected = info.get('requested_formats') or [info]
     sizes = [row.get('filesize') or row.get('filesize_approx') or 0 for row in selected]
     if sum(value for value in sizes if isinstance(value, (int, float)) and math.isfinite(value)) > media.MAX_FILE_BYTES:
-        raise ValueError('所选视频预计超过2GiB，请提供较小版本。')
+        raise ValueError('所选视频预计超过8GiB，请提供较小版本。')
     for row in selected:
         if row.get('has_drm'):
             raise ValueError('所选格式标记为 DRM 内容。')
@@ -299,8 +298,8 @@ def acquire(options, ydl_factory=None):
         write_json(state_file, state)
 
     try:
-        ffmpeg = shutil.which('ffmpeg')
-        ffprobe = shutil.which('ffprobe')
+        ffmpeg = media.find_tool('ffmpeg')
+        ffprobe = media.find_tool('ffprobe')
         if not ffmpeg or not ffprobe:
             raise ValueError('请先把本地 FFmpeg 与 ffprobe 加入 PATH。')
         if ydl_factory is None:
@@ -333,7 +332,7 @@ def acquire(options, ydl_factory=None):
             name = str(event.get('filename') or event.get('tmpfilename') or 'media')
             totals[name] = max(totals.get(name, 0), size)
             if sum(totals.values()) > media.MAX_FILE_BYTES:
-                raise ValueError('累计媒体下载超过2GiB，保留已有部分文件。')
+                raise ValueError('累计媒体下载超过8GiB，保留已有部分文件。')
             if time.monotonic() - started > 3600:
                 raise ValueError('本次下载已超过一小时，保留部分文件供下次继续。')
 
@@ -381,7 +380,7 @@ def acquire(options, ydl_factory=None):
             raise ValueError('页面所选格式有音轨，但下载文件没有音轨。')
         media._run([ffmpeg, '-hide_banner', '-nostdin', '-v', 'error', '-xerror', '-protocol_whitelist', 'file,pipe',
                     '-i', str(source), '-map', '0:V:0', '-map', '0:a?', '-f', 'null', '-'],
-                   timeout=min(1800, max(60, expected * 1.5)))
+                   timeout=min(7200, max(60, expected * 1.5)))
         state['video'] = {'path': source.name, 'sha256': sha256(source), 'bytes': source.stat().st_size,
                           'reused_verified_video': source == verified_video,
                           'decode_passed': True, **probe}

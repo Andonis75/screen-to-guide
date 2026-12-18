@@ -31,7 +31,7 @@ class ResumeTests(unittest.TestCase):
                                       no_ocr=False, transcript_json=None, resume=False)
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
-        self.stack.enter_context(patch.object(lesson.shutil, 'which', return_value='tool'))
+        self.stack.enter_context(patch.object(lesson.media, 'find_tool', return_value='tool'))
         self.stack.enter_context(patch.object(lesson.media, 'probe_media', return_value={'has_audio': True, 'duration_seconds': 10}))
         self.audio = self.stack.enter_context(patch.object(lesson.media, 'extract_audio'))
         self.asr = self.stack.enter_context(patch.object(lesson.inference, 'transcribe'))
@@ -69,6 +69,19 @@ class ResumeTests(unittest.TestCase):
         for mock in (self.audio, self.asr, self.frames, self.ocr, self.playback):
             mock.assert_not_called()
         self.assertEqual(sentinel.read_text(), 'existing authored document')
+
+    def test_no_copy_video_keeps_materials_without_allocating_playback(self):
+        self.options.no_copy_video = True
+        lesson.prepare(self.options)
+        self.playback.assert_not_called()
+        manifest = json.loads((self.output / 'lesson-evidence.json').read_text('utf-8'))
+        self.assertIsNone(manifest['video'])
+        self.assertEqual(manifest['processing']['playback']['status'], 'disabled')
+        self.assertTrue(manifest['frames'])
+        self.options.resume = True
+        self.reset_engines()
+        lesson.prepare(self.options)
+        self.playback.assert_not_called()
 
     def test_failed_ocr_resumes_after_frames_without_repeating_transcription(self):
         self.ocr.side_effect = RuntimeError('temporary OCR failure')

@@ -16,10 +16,14 @@
 
 ## 单独下载的模型
 
-- 视觉：Qwen/Qwen2.5-VL-7B-Instruct 的 OpenVINO INT4 转换版本。
-  来源：https://huggingface.co/OpenVINO/Qwen2.5-VL-7B-Instruct-int4-ov
-  固定版本：`48494b1aceaf169fc276b912baa876aa0e43e535`。
-  模型卡声明 Apache-2.0；原作者 Qwen，转换发布者 OpenVINO。
+视觉模型由 Qwen 发布，OpenVINO 提供 INT4 转换版。以下模型卡均标注 Apache-2.0。
+
+| 模型 | 固定快照 |
+| --- | --- |
+| [Qwen3.8-27B](https://huggingface.co/OpenVINO/Qwen3.8-27B-int4-ov) | `d15f4d91eccd11dd44f615ffdb539c61bf1f1e6e` |
+| [Qwen3.5-4B](https://huggingface.co/OpenVINO/Qwen3.5-4B-int4-ov) | `f2377291372c62c0114ee20a094261fa3b193b0b` |
+| [Qwen2.5-VL-7B-Instruct](https://huggingface.co/OpenVINO/Qwen2.5-VL-7B-Instruct-int4-ov) | `48494b1aceaf169fc276b912baa876aa0e43e535` |
+
 - 语音：OpenAI Whisper base 的 OpenVINO FP16 转换版本。
   来源：https://huggingface.co/OpenVINO/whisper-base-fp16-ov
   固定版本：`84fbe975a79a8c996fd32c036558f29e2db6670f`。
@@ -35,9 +39,3 @@ FFmpeg / FFprobe 由系统现有安装提供，本包不重新分发其二进制
 yt-dlp 是可选的视频获取依赖，版本单独固定在 `requirements-download.txt`；用户显式安装后由下载入口调用，发布包不包含其程序或下载媒体。
 上游：https://github.com/yt-dlp/yt-dlp
 OpenCV、Pillow、NumPy、PyClipper、Shapely、PyYAML、Hugging Face Hub 等依赖保留各自上游许可证。
-
-## 工作流参考
-
-0.2.0 参考了 [BiliNote](https://github.com/JefferyHcool/BiliNote) 的字幕复用、任务恢复和笔记组织思路。本项目的字幕解析、阶段缓存、获取入口及概览渲染为独立实现，未复制该项目代码。单条视频对照不作为通用质量排名。
-
-`scripts/create_test_fixture.py` 生成的界面、项目名称和文件均为虚构工程素材，用于验证程序流程。

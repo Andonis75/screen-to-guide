@@ -10,11 +10,23 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
+const { Blob, atob, resolveObjectURL } = require("node:buffer");
 
 const template = fs.readFileSync(path.join(__dirname, "../assets/lesson.html"), "utf8");
-const script = [...template.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)]
+const applicationScript = html => [...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)]
   .map(match => match[1]).find(source => source.includes('"use strict"'));
-assert.ok(script, "lesson.html must contain its application script");
+assert.ok(applicationScript(template), "lesson.html must contain its application script");
+const compiledScripts = new Map();
+const activePlayers = new Set();
+const descendants = element => element.children.flatMap(child =>
+  typeof child === "object" ? [child, ...descendants(child)] : []);
+
+test.afterEach(() => {
+  // Node owns its Blob registry beyond a VM context. Revoke test-owned URLs
+  // after each simulated document, like releasing a real document's lifetime.
+  for (const player of activePlayers) player.dispose();
+  activePlayers.clear();
+});
 
 class Element {
   constructor(tagName = "div") {
@@ -26,8 +38,15 @@ class Element {
     this.className = "";
     this.hidden = false;
     this.open = false;
+    this.parentNode = null;
+    this.style = {};
   }
-  append(...children) { this.children.push(...children); }
+  append(...children) {
+    for (const child of children) {
+      if (typeof child === "object") child.parentNode = this;
+      this.children.push(child);
+    }
+  }
   appendChild(child) { this.append(child); return child; }
   setAttribute(name, value) { this.attributes.set(name, String(value)); }
   getAttribute(name) { return this.attributes.get(name) ?? (name === "src" ? this.src || null : null); }
@@ -43,6 +62,13 @@ class Element {
   click() { this.emit("click"); }
   showModal() { this.open = true; }
   close() { this.open = false; this.emit("close"); }
+  remove() {
+    if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this);
+    this.parentNode = null;
+  }
+  focus() {}
+  select() {}
+  decode() { return Promise.resolve(); }
   getBoundingClientRect() { return { left: 0, top: 0, right: 100, bottom: 100 }; }
 }
 
@@ -103,14 +129,28 @@ class Video extends Element {
     this.seeking = false;
     this.emit("seeked");
   }
+  beginAsyncSeek(seconds) {
+    this.seeking = true;
+    this.currentTime = seconds;
+    this.emit("seeking");
+  }
+  completeAsyncSeek(actualSeconds = this.currentTime) {
+    // Browsers report seek completion separately from assigning currentTime.
+    // Allow a small differing final media time; this is a clock simulation,
+    // not proof of codec/keyframe precision in any browser.
+    this.currentTime = actualSeconds;
+    this.seeking = false;
+    this.emit("seeked");
+  }
   requestVideoFrameCallback(callback) { return this.clock.schedule(callback, "video-frame"); }
   cancelVideoFrameCallback(id) { this.clock.cancel(id); }
 }
 
-function createPlayer({ readyState = 4 } = {}) {
+function createPlayer({ readyState = 4, payload, payloadText, html = template } = {}) {
   const clock = new Clock(), video = new Video(clock), elements = new Map();
+  const createdElements = new Set(), objectUrls = new Set();
   video.readyState = readyState;
-  for (const match of template.matchAll(/\bid="([^"]+)"/g)) elements.set(match[1], new Element());
+  for (const match of html.matchAll(/\bid="([^"]+)"/g)) elements.set(match[1], new Element());
   elements.set("video", video);
   const chapter = (title, start, end, screenshot) => ({
     title, start_seconds: start, end_seconds: end, paragraphs: [], bullets: [],
@@ -118,7 +158,7 @@ function createPlayer({ readyState = 4 } = {}) {
       timestamp_seconds: screenshot, path: "frames/example.jpg", caption: "配置界面",
     }],
   });
-  elements.get("lesson-data").textContent = JSON.stringify({
+  const data = payload || {
     markdown: "Test lesson",
     lesson: {
       title: "MCP 教学", summary: "测试章节播放范围", video: "source.mkv",
@@ -126,15 +166,45 @@ function createPlayer({ readyState = 4 } = {}) {
       prerequisites: [], glossary: [], references: [],
       sections: [chapter("在 Cline 中配置 MCP", 223, 330, 240), chapter("下一章", 400, 480)],
     },
-  });
+  };
+  video.duration = data.lesson.source.duration_seconds;
+  elements.get("lesson-data").textContent = payloadText || JSON.stringify(data);
+  for (const element of elements.values()) createdElements.add(element);
   const document = {
     getElementById(id) {
       if (!elements.has(id)) elements.set(id, new Element());
       return elements.get(id);
     },
-    createElement: name => new Element(name),
-    body: new Element("body"), images: [], querySelectorAll: () => [],
+    createElement(name) {
+      const element = new Element(name);
+      createdElements.add(element);
+      return element;
+    },
+    body: new Element("body"),
+    get images() { return [...createdElements].filter(element => element.tagName === "IMG"); },
+    querySelectorAll(selector) {
+      if (selector === "#toc a") return descendants(elements.get("toc")).filter(element => element.tagName === "A");
+      if (selector === "#overview,.chapter,.auxiliary:not([hidden])") {
+        return [...createdElements].filter(element => element === elements.get("overview") ||
+          element.className.split(/\s+/).includes("chapter") ||
+          (element.className.split(/\s+/).includes("auxiliary") && !element.hidden));
+      }
+      throw new Error(`Unhandled test DOM selector: ${selector}`);
+    },
   };
+  class DocumentURL extends URL {
+    static createObjectURL(blob) {
+      const url = URL.createObjectURL(blob);
+      objectUrls.add(url);
+      return url;
+    }
+    static revokeObjectURL(url) { URL.revokeObjectURL(url); objectUrls.delete(url); }
+  }
+  class IntersectionObserver {
+    constructor(callback) { this.callback = callback; this.observed = new Set(); }
+    observe(element) { this.observed.add(element); }
+    disconnect() { this.observed.clear(); }
+  }
   const globals = {
     console, document, performance: { now: () => clock.now },
     setTimeout: (fn, delay) => clock.schedule(fn, "timeout", delay),
@@ -143,25 +213,37 @@ function createPlayer({ readyState = 4 } = {}) {
     clearInterval: id => clock.cancel(id),
     requestAnimationFrame: fn => clock.schedule(fn, "animation-frame"),
     cancelAnimationFrame: id => clock.cancel(id),
-    URL, Blob,
+    URL: DocumentURL, Blob, atob, IntersectionObserver,
+    print() {},
   };
   globals.window = globals;
   const context = vm.createContext(globals);
-  vm.runInContext(script, context, { filename: "lesson.html" });
-  const descendants = element => element.children.flatMap(child =>
-    typeof child === "object" ? [child, ...descendants(child)] : []);
+  if (!compiledScripts.has(html)) compiledScripts.set(html, new vm.Script(applicationScript(html), { filename: "lesson.html" }));
+  try {
+    compiledScripts.get(html).runInContext(context);
+  } catch (error) {
+    for (const url of objectUrls) URL.revokeObjectURL(url);
+    throw error;
+  }
   const chapterButtons = descendants(elements.get("chapters"))
     .filter(element => element.className === "jump");
   const imageButtons = descendants(elements.get("chapters"))
     .filter(element => element.className === "figure-time");
-  return {
-    clock, video, elements, chapterButtons, imageButtons,
+  const player = {
+    clock, video, elements, chapterButtons, imageButtons, document, objectUrls,
+    dispose() {
+      if (elements.get("player").open) elements.get("player").close();
+      for (const url of objectUrls) URL.revokeObjectURL(url);
+      objectUrls.clear();
+    },
     open(start, end, title = "测试章节") {
       context.testArgs = [start, end, title];
       vm.runInContext("openVideo(...testArgs)", context);
     },
     reach(seconds) { video.currentTime = seconds; video.emit("timeupdate"); },
   };
+  activePlayers.add(player);
+  return player;
 }
 
 test("generated chapter button starts its chapter and clamps playback to the exact end", () => {
@@ -354,3 +436,164 @@ test("metadata arriving after the dialog closes does not restart playback", () =
   assert.equal(p.elements.get("player").open, false);
   assert.equal(p.clock.pending.size, 0);
 });
+
+test("simulated asynchronous seek completion preserves a slightly rounded in-range position", () => {
+  const p = createPlayer();
+  p.chapterButtons[0].click();
+  p.video.beginAsyncSeek(260.2);
+  p.video.completeAsyncSeek(260.216);
+  assert.equal(p.video.currentTime, 260.216);
+  assert.equal(p.video.paused, false);
+  p.reach(330.03);
+  assert.equal(p.video.currentTime, 330);
+  assert.equal(p.video.paused, true);
+});
+
+test("simulated late seek completion beyond the chapter end remains paused and is corrected", () => {
+  const p = createPlayer();
+  p.chapterButtons[0].click();
+  p.video.beginAsyncSeek(350);
+  assert.equal(p.video.paused, true);
+  p.video.completeAsyncSeek(330.035);
+  assert.equal(p.video.currentTime, 330);
+  assert.equal(p.video.paused, true);
+  assert.equal(p.clock.pending.size, 0);
+});
+
+test("simulated old seek completion after a chapter switch respects the newly selected range", () => {
+  const p = createPlayer();
+  p.chapterButtons[0].click();
+  p.video.beginAsyncSeek(260);
+  p.chapterButtons[1].click();
+  p.video.completeAsyncSeek(260.02);
+  assert.equal(p.video.currentTime, 400);
+  assert.equal(p.video.paused, false);
+  p.reach(480.04);
+  assert.equal(p.video.currentTime, 480);
+  assert.equal(p.video.paused, true);
+});
+
+test("simulated seek completion after closing cannot restart playback or its monitor", () => {
+  const p = createPlayer();
+  p.chapterButtons[0].click();
+  p.video.beginAsyncSeek(260);
+  const playCount = p.video.playCount;
+  p.elements.get("close-video").click();
+  p.video.completeAsyncSeek(340);
+  assert.equal(p.video.playCount, playCount);
+  assert.equal(p.video.paused, true);
+  assert.equal(p.elements.get("player").open, false);
+  assert.equal(p.clock.pending.size, 0);
+});
+
+// Optional acceptance fixture: execute the generated HTML's own application
+// script and embedded chapter data with deterministic media/clock events.
+// This validates playback behavior; it does not claim browser codec/UI testing.
+if (process.env.SCREEN_GUIDE_PLAYBACK_HTML) {
+  const html = fs.readFileSync(process.env.SCREEN_GUIDE_PLAYBACK_HTML, "utf8");
+  const embedded = html.match(/<script\b[^>]*\bid="lesson-data"[^>]*>([\s\S]*?)<\/script>/);
+  assert.ok(embedded, "generated guide must embed its lesson payload");
+  const payload = JSON.parse(embedded[1]);
+  for (const [index, section] of payload.lesson.sections.entries()) {
+    test(`generated guide chapter ${index + 1}: start, endpoint, replay, and full-video continuation`, () => {
+      const p = createPlayer({ html, payload, payloadText: embedded[1] });
+      const start = section.start_seconds;
+      const end = Math.min(section.end_seconds, p.video.duration);
+      assert.ok(end > start, "chapter must have a playable interval");
+      p.chapterButtons[index].click();
+      assert.equal(p.video.currentTime, start);
+      assert.equal(p.video.paused, false);
+      p.reach(end - 0.2);
+      p.clock.tick(p.video);
+      assert.equal(p.video.paused, false, "must not stop early");
+      p.video.currentTime = end + 0.1;
+      p.clock.tick(p.video);
+      assert.equal(p.video.currentTime, end);
+      assert.equal(p.video.paused, true);
+      p.elements.get("replay-chapter").click();
+      assert.equal(p.video.currentTime, start);
+      assert.equal(p.video.paused, false);
+      p.reach(end + 0.1);
+      assert.equal(p.video.currentTime, end);
+      assert.equal(p.video.paused, true);
+      if (end < p.video.duration) {
+        p.elements.get("continue-video").click();
+        p.reach(Math.min(end + 1, p.video.duration - 0.01));
+        p.clock.tick(p.video);
+        assert.equal(p.video.paused, false);
+        assert.ok(p.video.currentTime > end);
+      }
+    });
+  }
+  test("generated guide screenshot links stop at their owning chapter boundary", () => {
+    const p = createPlayer({ html, payload, payloadText: embedded[1] });
+    const screenshots = payload.lesson.sections.flatMap(section =>
+      (section.images || []).map(image => ({ section, image })));
+    assert.equal(p.imageButtons.length, screenshots.length);
+    screenshots.forEach(({ section, image }, index) => {
+      p.imageButtons[index].click();
+      assert.equal(p.video.currentTime, image.timestamp_seconds);
+      p.reach(section.end_seconds + 0.1);
+      assert.equal(p.video.currentTime, Math.min(section.end_seconds, p.video.duration));
+      assert.equal(p.video.paused, true);
+      p.elements.get("replay-chapter").click();
+      assert.equal(p.video.currentTime, section.start_seconds);
+    });
+  });
+
+  if (payload.embedded_resources) {
+    test("standalone initializes every image, original/evidence link and video with real byte-identical Blob URLs", async () => {
+      assert.ok(process.env.SCREEN_GUIDE_PLAYBACK_SOURCE_DIR,
+        "Set SCREEN_GUIDE_PLAYBACK_SOURCE_DIR to the original guide directory for standalone byte comparisons");
+      const sourceRoot = path.resolve(process.env.SCREEN_GUIDE_PLAYBACK_SOURCE_DIR);
+      const p = createPlayer({ html, payload, payloadText: embedded[1] });
+      const nodes = descendants(p.elements.get("chapters"));
+      const expectedImages = payload.lesson.sections.flatMap(section => section.images);
+      const originalLinks = nodes.filter(element => element.tagName === "FIGURE")
+        .map(figure => figure.children.find(element => element.tagName === "A"));
+      const evidenceLinks = nodes.filter(element => element.className === "command-sources")
+        .flatMap(descendants).filter(element => element.tagName === "A");
+      const expectedEvidence = payload.lesson.sections.flatMap(section => section.steps.flatMap((_, step) =>
+        (section.commands || []).filter(command => command.step_number === step + 1))
+        .flatMap(command => command.evidence));
+      assert.equal(p.document.images.length, expectedImages.length, "all chapter images must initialize");
+      assert.equal(originalLinks.length, expectedImages.length, "all original-image links must initialize");
+      assert.equal(evidenceLinks.length, expectedEvidence.length, "all command-evidence links must initialize");
+      const verified = new Map();
+      const verifyBlob = async (url, relative, type) => {
+        assert.ok(typeof url === "string" && url.startsWith("blob:"), `${relative} must use a Blob URL`);
+        const blob = resolveObjectURL(url);
+        assert.ok(blob instanceof Blob, `${relative} must resolve in the native Node Blob registry`);
+        assert.ok(blob.type.startsWith(type), `${relative} must have the expected media type`);
+        assert.ok(!path.isAbsolute(relative) && !relative.includes("\\") && !relative.split("/").includes(".."));
+        const target = path.resolve(sourceRoot, relative);
+        const within = path.relative(sourceRoot, target);
+        assert.ok(within && !within.startsWith("..") && !path.isAbsolute(within), "source media must stay inside the source directory");
+        if (verified.has(relative)) {
+          assert.equal(url, verified.get(relative), "repeated references must reuse the same valid Blob URL");
+          return;
+        }
+        const actual = Buffer.from(await blob.arrayBuffer()), original = fs.readFileSync(target);
+        assert.equal(actual.length, original.length, `${relative} byte length differs`);
+        assert.equal(Buffer.compare(actual, original), 0, `${relative} bytes differ from the source file`);
+        verified.set(relative, url);
+      };
+      for (let index = 0; index < expectedImages.length; index++) {
+        await verifyBlob(p.document.images[index].src, expectedImages[index].path, "image/");
+        await verifyBlob(originalLinks[index].href, expectedImages[index].path, "image/");
+      }
+      for (let index = 0; index < expectedEvidence.length; index++) {
+        await verifyBlob(evidenceLinks[index].href, expectedEvidence[index].image, "image/");
+      }
+      assert.ok(!p.video.src, "standalone video should be decoded lazily when playback is requested");
+      p.chapterButtons[0].click();
+      await verifyBlob(p.video.src, payload.lesson.video, "video/mp4");
+      const videoUrl = p.video.src;
+      p.elements.get("close-video").click();
+      assert.ok(resolveObjectURL(videoUrl), "closing the dialog must retain media for subsequent replay");
+      p.chapterButtons[0].click();
+      assert.equal(p.video.src, videoUrl, "reopening must reuse the existing video Blob");
+      assert.equal(p.objectUrls.size, verified.size, "initialization/replay must not allocate duplicate resource URLs");
+    });
+  }
+}

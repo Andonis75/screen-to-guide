@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from .actions import validate_action_evidence
+from .commands import command_markdown, validate_commands
 
 STATUSES = {"pending": "待复核", "confirmed": "已确认", "uncertain": "存疑"}
 UNVERIFIED_NOTE = "无证据草稿：未提供抽帧记录，时间与截图未经来源关联校验。"
@@ -54,6 +55,8 @@ def _validate(manifest, root):
         raise ValueError("Expected manifest schema_version 1")
     # Reject non-JSON values and NaN before embedding. Never mutate caller data.
     data = json.loads(json.dumps(manifest, ensure_ascii=False, allow_nan=False))
+    if "command_evidence_required" in data and type(data["command_evidence_required"]) is not bool:
+        raise ValueError("command_evidence_required must be boolean")
     for key, default in (("title", "操作手册草稿"), ("created_at", "")):
         data[key] = _text(data.get(key, default), key)
     for key in ("source", "processing"):
@@ -66,6 +69,8 @@ def _validate(manifest, root):
         tutorial = data["tutorial"]
         if not isinstance(tutorial, dict):
             raise ValueError("tutorial must be an object")
+        if "command_evidence_required" in tutorial and type(tutorial["command_evidence_required"]) is not bool:
+            raise ValueError("tutorial.command_evidence_required must be boolean")
         for field in ("summary", "completion"):
             tutorial[field] = _text(tutorial.get(field, ""), f"tutorial.{field}")
         tutorial["prerequisites"] = _texts(tutorial.get("prerequisites", []), "tutorial.prerequisites")
@@ -122,7 +127,17 @@ def _validate(manifest, root):
                     if end < item["timestamp_seconds"] or (duration is not None and end > duration):
                         raise ValueError("end_seconds is outside the step/source interval")
     frames = {frame["id"]: frame for frame in data["frames"]}
-    for step in data["steps"]:
+    for index, step in enumerate(data["steps"]):
+        following = data["steps"][index + 1] if index + 1 < len(data["steps"]) else None
+        command_end = step.get("end_seconds")
+        if command_end is None and following and following["playback_start_seconds"] > step["playback_start_seconds"]:
+            command_end = following["playback_start_seconds"]
+        step["commands"] = validate_commands(step.get("commands", []), root, data["source"],
+                                             step_count=len(step["actions"]),
+                                             start_seconds=step["playback_start_seconds"],
+                                             end_seconds=command_end)
+        if step["commands"] and "tutorial" not in data:
+            raise ValueError("Copyable commands belong in a reading tutorial, not an internal review draft")
         refs = step["frame_ids"]
         if any(frame_id not in frames for frame_id in refs):
             raise ValueError("step references an unknown frame id")
@@ -195,6 +210,8 @@ def _tutorial_markdown(data):
             lines += [_md(step["description"]), ""]
         if step["actions"]:
             lines += [f"{number}. {_md(action)}" for number, action in enumerate(step["actions"], 1)] + [""]
+        for command in step["commands"]:
+            lines += command_markdown(command)
         if step["outcome"]:
             lines += ["**完成后：** " + _md(step["outcome"]), ""]
         if step["image"]:
@@ -221,12 +238,17 @@ def render_guide(manifest: dict, output_dir: Path) -> dict:
     tutorial_mode = "tutorial" in data
     template_name = "tutorial.html" if tutorial_mode else "guide.html"
     template = (Path(__file__).resolve().parents[2] / "assets" / template_name).read_text(encoding="utf-8")
+    if tutorial_mode:
+        command_ui = (Path(__file__).resolve().parents[2] / "assets" / "command-ui.js").read_text(encoding="utf-8")
+        template = template.replace("/*__COMMAND_UI__*/", command_ui)
     serialized = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False)
     embedded = serialized.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
-    replacements = {"__GUIDE_DATA__": embedded, "__GUIDE_TITLE__": html.escape(data["title"], quote=True)}
-    page = re.sub(r"__GUIDE_DATA__|__GUIDE_TITLE__", lambda match: replacements[match.group()], template)
-    root.mkdir(parents=True, exist_ok=True)
     markdown = _tutorial_markdown(data) if tutorial_mode else _markdown(data)
+    markdown_json = json.dumps(markdown, ensure_ascii=False).replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+    replacements = {"__GUIDE_DATA__": embedded, "__GUIDE_TITLE__": html.escape(data["title"], quote=True),
+                    "__GUIDE_MARKDOWN__": markdown_json}
+    page = re.sub(r"__GUIDE_DATA__|__GUIDE_TITLE__|__GUIDE_MARKDOWN__", lambda match: replacements[match.group()], template)
+    root.mkdir(parents=True, exist_ok=True)
     for key, content in (("html", page), ("markdown", markdown), ("json", serialized + "\n")):
-        paths[key].write_text(content, encoding="utf-8")
+        paths[key].write_text(content, encoding="utf-8", newline="\n")
     return paths

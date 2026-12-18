@@ -156,8 +156,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--end", type=float, required=True)
     parser.add_argument("--fps", type=float, default=8)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--ffmpeg", default="ffmpeg")
-    parser.add_argument("--ffprobe", default="ffprobe")
+    parser.add_argument("--ffmpeg", default=media.find_tool("ffmpeg") or "ffmpeg")
+    parser.add_argument("--ffprobe", default=media.find_tool("ffprobe") or "ffprobe")
     args = parser.parse_args(argv)
     try:
         data = sample_sequence(args.video, args.output_dir, start=args.start, end=args.end, fps=args.fps,

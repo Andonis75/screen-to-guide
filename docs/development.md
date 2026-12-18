@@ -23,6 +23,7 @@ New-Item -ItemType Directory -Force -Path $env:PIP_CACHE_DIR,$env:TMP | Out-Null
 $env:PYTHONUTF8="1"
 .\.runtime\venv\Scripts\python.exe -m pytest tests -q
 node --test tests/test_lesson_playback.cjs
+node --test tests/test_command_copy.cjs
 ```
 
 媒体集成测试需要 FFmpeg、FFprobe 在 PATH 中。测试所验证的行为与真实视频记录见[验证记录](validation.md)。
